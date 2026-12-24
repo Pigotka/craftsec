@@ -19,7 +19,8 @@ for testing. Inside Remote Desktop it works only while that window is open and n
 A host needs an NVIDIA GPU (driver 531+) and an active display. A PC without a monitor needs a virtual
 display driver or a dummy plug; `craftsec displays` shows what can be captured. A client needs any GPU that decodes HEVC.
 
-Ctrl+Alt+Shift plus: **Q** disconnect, **F** full screen/window, **I** immersive keys on/off, **M** relative mouse for games.
+Ctrl+Alt+Shift plus: **Q** disconnect, **F** full screen/window, **I** immersive keys on/off, **M** relative mouse for games,
+**D** diagnostics: frame rate, delay and where it comes from, lost data, input and sound, with a summary in plain words.
 The client takes your keyboard and mouse only while it shows a current picture. If the host has none, it says why and
 gives them back.
 The clipboard is shared both ways: text, rich text and pictures up to 64 MB, but no files. What you copy on the client goes to
@@ -39,6 +40,7 @@ Client: UDP -> D3D11 video decoder -> video processor -> tearing present. Raw fr
 - The mouse cursor is drawn by the client from the host's cursor shape, so it moves without network delay.
 - `capture.rs`: capture has its own D3D device, because `AcquireNextFrame` holds the device lock while it waits.
 - `clip.rs`: clipboard transfer in acknowledged chunks beside the video, limited to about 200 Mbit/s.
+- `diag.rs`: the diagnostics panel. It is drawn into the picture, because a window on top would cost a frame of delay.
 - `sound.rs`: uncompressed sound, every packet sent twice. The client keeps about 20 ms waiting, more if packets arrive
   unevenly, and plays minimally faster or slower to match the host's clock.
 - `service.rs`: keeps a SYSTEM host in the session that owns the screen; the client reconnects when that changes.

@@ -2,6 +2,7 @@
 //! video processor, then an immediate present.
 
 use crate::decoder::Decoder;
+use crate::diag::Image;
 use crate::gfx::*;
 use anyhow::{Context, Result};
 use std::mem::ManuallyDrop;
@@ -43,6 +44,8 @@ pub struct Renderer {
     vsync: bool,
     pipe: Option<Pipe>,
     query: ID3D11Query,
+    /// Drawn over the top left corner of every picture.
+    panel: Option<(ID3D11Texture2D, u32, u32)>,
 }
 
 impl Renderer {
@@ -91,6 +94,7 @@ impl Renderer {
             vsync,
             pipe: None,
             query: query.unwrap(),
+            panel: None,
         })
     }
 
@@ -106,6 +110,20 @@ impl Renderer {
             self.sc.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, self.flags)?;
         }
         Ok(true)
+    }
+
+    pub fn set_panel(&mut self, i: Option<&Image>) -> Result<()> {
+        let Some(i) = i else {
+            self.panel = None;
+            return Ok(());
+        };
+        if self.panel.as_ref().is_none_or(|p| (p.1, p.2) != (i.w, i.h)) {
+            let t = self.gpu.texture(i.w, i.h, DXGI_FORMAT_B8G8R8A8_UNORM, 1, D3D11_BIND_SHADER_RESOURCE, false)?;
+            self.panel = Some((t, i.w, i.h));
+        }
+        let t = &self.panel.as_ref().unwrap().0;
+        unsafe { self.gpu.ctx.UpdateSubresource(t, 0, None, i.px.as_ptr() as *const _, i.w * 4, 0) };
+        Ok(())
     }
 
     fn open_pipe(&mut self, dec: &Decoder, tex: &ID3D11Texture2D, pic: RECT) -> Result<()> {
@@ -185,6 +203,12 @@ impl Renderer {
             let r = self.vctx.VideoProcessorBlt(&p.vp, &p.out, 0, std::slice::from_ref(&st));
             ManuallyDrop::drop(&mut st.pInputSurface);
             r.context("VideoProcessorBlt")?;
+            if let Some((t, w, h)) = &self.panel {
+                let back: ID3D11Texture2D = self.sc.GetBuffer(0)?;
+                let (w, h) = ((*w).min(self.size.0), (*h).min(self.size.1));
+                let part = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+                self.gpu.ctx.CopySubresourceRegion(&back, 0, 0, 0, 0, t, 0, Some(&part));
+            }
             if let Some(path) = dump {
                 let back: ID3D11Texture2D = self.sc.GetBuffer(0)?;
                 let (w, h, px) = self.gpu.read_bgra(&back)?;

@@ -330,6 +330,12 @@ impl Player {
         }
     }
 
+    /// Milliseconds waiting and dropouts so far, while something plays.
+    pub fn info(&self) -> Option<(f64, u32)> {
+        let q = self.q.lock().unwrap();
+        q.playing.then(|| ((q.level / RATE as f32 * 1000.0) as f64, q.lost + q.starved))
+    }
+
     pub fn stats(&self) -> String {
         let q = self.q.lock().unwrap();
         format!("sound {:.0} ms waiting, {} lost, {} late", q.level / RATE as f32 * 1000.0, q.lost, q.starved)

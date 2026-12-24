@@ -2,6 +2,7 @@
 
 use crate::capture::*;
 use crate::clip;
+use crate::diag::{cpu_times, HostTotals};
 use crate::encoder::*;
 use crate::gfx::*;
 use crate::input::*;
@@ -50,6 +51,26 @@ struct Shared {
     pictures: AtomicU64,
     clip: clip::Link,
     want_sound: AtomicBool,
+    /// Totals for the client's diagnostics.
+    frames: AtomicU64,
+    encode_us: AtomicU64,
+    send_us: AtomicU64,
+}
+
+impl Shared {
+    fn totals(&self) -> HostTotals {
+        let (idle, cpu) = cpu_times();
+        HostTotals {
+            clock: now_us(),
+            pictures: self.pictures.load(Relaxed),
+            frames: self.frames.load(Relaxed),
+            encode_us: self.encode_us.load(Relaxed),
+            send_us: self.send_us.load(Relaxed),
+            resent: self.tx.resent.load(Relaxed),
+            idle,
+            cpu,
+        }
+    }
 }
 
 struct Active {
@@ -188,6 +209,9 @@ fn handle(a: &mut Active, p: &[u8], inj: &mut Injector) -> bool {
                 sh.tx.session.send(&[T_CLIP_ON]);
             }
             sh.want_sound.store(p.get(10) == Some(&1), Relaxed);
+            if p.get(11) == Some(&1) {
+                sh.tx.session.send(&sh.totals().encode());
+            }
         }
         Some(&T_NACK) => {
             if !sh.tx.retransmit(p) {
@@ -233,6 +257,9 @@ fn start(o: &Opts, session: Session, hello: Hello) -> Active {
         pictures: AtomicU64::new(0),
         clip: clip::Link::new(),
         want_sound: AtomicBool::new(false),
+        frames: AtomicU64::new(0),
+        encode_us: AtomicU64::new(0),
+        send_us: AtomicU64::new(0),
     });
     let (s1, s2, o1) = (sh.clone(), sh.clone(), o.clone());
     let video = std::thread::spawn(move || {
@@ -414,6 +441,9 @@ fn collect(
         n += 1;
         t_enc += done - j.submitted;
         t_send += now - done;
+        sh.encode_us.fetch_add(done - j.submitted, Relaxed);
+        sh.send_us.fetch_add(now - done, Relaxed);
+        sh.frames.fetch_add(1, Relaxed);
         if now - since > 1_000_000 {
             if o.stats {
                 println!(

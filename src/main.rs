@@ -2,6 +2,7 @@ mod capture;
 mod client;
 mod clip;
 mod decoder;
+mod diag;
 mod encoder;
 mod gfx;
 mod hevc;
@@ -32,6 +33,7 @@ ON EACH PC YOU WANT TO CONTROL (as administrator)
 
 WHILE CONNECTED, Ctrl+Alt+Shift plus
   Q disconnect   F full screen/window   I send Win, Alt+Tab etc. on/off   M mouse mode for games
+  D diagnostics: frames, delay, network and what is slow
 
 ONCE, FOR ALL PCS
   craftsec keygen                 create craftsec.key; keep a copy next to craftsec.exe on every PC
@@ -40,6 +42,7 @@ OPTIONS
   connect  --windowed [WxH]  --fps N  --mbps N (default 80)  --vsync  --stats
            --no-clipboard      do not share copied text and pictures
            --no-sound          do not play the other PC's sound
+           --diag              start with the diagnostics shown
   install  --display N       which display, as listed by `craftsec displays`
   any      --key FILE
 
@@ -237,6 +240,7 @@ fn run() -> Result<()> {
                 no_input: a.flag("--no-input"),
                 no_clipboard: a.flag("--no-clipboard"),
                 no_sound: a.flag("--no-sound"),
+                diag: a.flag("--diag"),
                 seconds: a.parse("--seconds")?,
                 dump: a.value("--dump")?,
                 background: a.flag("--background"),

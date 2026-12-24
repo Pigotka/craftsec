@@ -70,6 +70,7 @@ impl Session {
 
     pub fn send(&self, plain: &[u8]) {
         debug_assert!(plain.len() <= MAX_PLAIN);
+        let n = self.nonce.fetch_add(1, Ordering::Relaxed);
         let drop = self.drop_permille.load(Ordering::Relaxed);
         if drop > 0 {
             let mut r = [0u8; 4];
@@ -78,7 +79,6 @@ impl Session {
                 return;
             }
         }
-        let n = self.nonce.fetch_add(1, Ordering::Relaxed);
         let mut d = [0u8; MAX_DGRAM];
         d[0] = P_DATA;
         d[1..5].copy_from_slice(&self.sid.to_le_bytes());
@@ -110,6 +110,10 @@ pub struct ReplayWindow {
 impl ReplayWindow {
     pub fn new() -> Self {
         ReplayWindow { next: 0, bits: vec![0; (WIN / 64) as usize] }
+    }
+    /// How many packets the other side has sent, as far as we know.
+    pub fn sent(&self) -> u64 {
+        self.next
     }
     fn seen(&self, n: u64) -> bool {
         n + WIN < self.next

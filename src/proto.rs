@@ -30,6 +30,8 @@ pub const T_CLIP_ON: u8 = 11;
 /// for having none. Sent if the byte after that in a ping is a 1.
 pub const T_SOUND: u8 = 12;
 pub const T_NO_SOUND: u8 = 13;
+/// Totals for the diagnostics, sent if one more byte in a ping is a 1.
+pub const T_STATS: u8 = 14;
 
 /// A pong ends with up to this many bytes of text if the host has no picture.
 pub const PROBLEM_MAX: usize = 500;

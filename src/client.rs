@@ -2,6 +2,7 @@
 
 use crate::clip;
 use crate::decoder::Decoder;
+use crate::diag::{self, cpu_times, HostTotals, Lat, Second};
 use crate::gfx::*;
 use crate::host::boost_thread;
 use crate::net::*;
@@ -36,6 +37,8 @@ pub struct Opts {
     pub no_input: bool,
     pub no_clipboard: bool,
     pub no_sound: bool,
+    /// Start with the diagnostics panel open.
+    pub diag: bool,
     pub seconds: Option<u64>,
     pub dump: Option<String>,
     /// Test aids: do not take the focus; lose some of our packets.
@@ -61,7 +64,8 @@ const STUCK_US: u64 = 2_000_000;
 
 struct InputTx {
     next: u32,
-    pending: VecDeque<(u32, [u8; EV_LEN])>,
+    /// Number, event, and when it was made.
+    pending: VecDeque<(u32, [u8; EV_LEN], u64)>,
 }
 
 struct Shared {
@@ -101,6 +105,16 @@ struct Shared {
     clip: clip::Link,
     sound: sound::Player,
     name: String,
+    /// The diagnostics panel is open.
+    diag: AtomicBool,
+    /// For the panel: the host's totals, times of the last second, and what
+    /// came over the network in this session.
+    host: Mutex<Option<HostTotals>>,
+    pings: Mutex<Lat>,
+    acks: Mutex<Lat>,
+    packets: AtomicU64,
+    packets_sent: AtomicU64,
+    wire_bytes: AtomicU64,
 }
 
 /// Remembers which key presses went to the host, so that each release goes
@@ -192,17 +206,17 @@ impl Shared {
         let mut q = self.input.lock().unwrap();
         let n = q.next;
         q.next = n.wrapping_add(1);
-        q.pending.push_back((n, e.encode()));
+        q.pending.push_back((n, e.encode(), now_us()));
         self.transmit(&q);
     }
 
     /// Sends every event the host has not confirmed yet, so losing a packet
     /// never loses a key press.
     fn transmit(&self, q: &InputTx) {
-        let Some((first, _)) = q.pending.front() else { return };
+        let Some((first, ..)) = q.pending.front() else { return };
         let mut p = vec![T_INPUT];
         p.extend(first.to_le_bytes());
-        for (_, e) in q.pending.iter().take((MAX_PLAIN - 5) / EV_LEN) {
+        for (_, e, _) in q.pending.iter().take((MAX_PLAIN - 5) / EV_LEN) {
             p.extend(e);
         }
         self.session().send(&p);
@@ -275,6 +289,13 @@ pub fn run(o: Opts) -> Result<()> {
         clip: clip::Link::new(),
         sound: sound::Player::new(same_pc(o.peer)),
         name: o.name.clone(),
+        diag: AtomicBool::new(o.diag),
+        host: Mutex::new(None),
+        pings: Mutex::new(Lat::default()),
+        acks: Mutex::new(Lat::default()),
+        packets: AtomicU64::new(0),
+        packets_sent: AtomicU64::new(0),
+        wire_bytes: AtomicU64::new(0),
     });
     APP.set(app.clone()).ok().context("client already running")?;
 
@@ -315,6 +336,8 @@ pub fn run(o: Opts) -> Result<()> {
                 if let Ok(s) = dial.take().unwrap().finish(&buf[..n], sk.clone()) {
                     a.adopt(s);
                     (session, win) = (a.session(), ReplayWindow::new());
+                    a.packets.store(0, Relaxed);
+                    a.packets_sent.store(0, Relaxed);
                     a.set_title(false);
                 }
                 continue;
@@ -327,7 +350,11 @@ pub fn run(o: Opts) -> Result<()> {
             let p = &plain[..len];
             let now = now_us();
             a.last_rx.store(now, Relaxed);
+            a.packets.fetch_add(1, Relaxed);
+            a.packets_sent.store(win.sent(), Relaxed);
+            a.wire_bytes.fetch_add(n as u64, Relaxed);
             match p.first() {
+                Some(&T_STATS) => *a.host.lock().unwrap() = HostTotals::decode(p),
                 Some(&T_FRAG) => {
                     let got = a.rx.lock().unwrap().push(p, now);
                     for m in got {
@@ -343,8 +370,9 @@ pub fn run(o: Opts) -> Result<()> {
                 Some(&T_INPUT_ACK) => {
                     if let Some(next) = u32_at(p, 1) {
                         let mut q = a.input.lock().unwrap();
-                        while q.pending.front().is_some_and(|(s, _)| (next.wrapping_sub(*s) as i32) > 0) {
-                            q.pending.pop_front();
+                        while q.pending.front().is_some_and(|(s, ..)| (next.wrapping_sub(*s) as i32) > 0) {
+                            let (.., made) = q.pending.pop_front().unwrap();
+                            a.acks.lock().unwrap().push(now.saturating_sub(made) as f64 / 1000.0);
                         }
                     }
                 }
@@ -389,7 +417,7 @@ pub fn run(o: Opts) -> Result<()> {
             if n % 10 == 0 {
                 let mut p = vec![T_PING];
                 p.extend(now.to_le_bytes());
-                p.extend([share as u8, sound as u8]);
+                p.extend([share as u8, sound as u8, (n % 100 == 0) as u8]);
                 a.session().send(&p);
             }
             let ctl = a.rx.lock().unwrap().tick(now, rtt);
@@ -410,7 +438,7 @@ pub fn run(o: Opts) -> Result<()> {
     let h = hwnd.0 as isize;
     let render = std::thread::spawn(move || {
         boost_thread();
-        if let Err(e) = render_loop(&a, HWND(h as *mut _), frames, vsync, stats, dump, secs) {
+        if let Err(e) = render_loop(&a, HWND(h as *mut _), frames, hello, vsync, stats, dump, secs) {
             a.fail(format!("{e:#}"));
         }
     });
@@ -446,6 +474,7 @@ fn same_pc(peer: SocketAddr) -> bool {
 fn on_pong(a: &Shared, p: &[u8], now: u64) {
     let (Some(t0), Some(host), Some(end)) = (u64_at(p, 1), u64_at(p, 9), u32_at(p, 17)) else { return };
     let rtt = now.saturating_sub(t0);
+    a.pings.lock().unwrap().push(rtt as f64 / 1000.0);
     let best = a.rtt.load(Relaxed);
     // Trust the clock comparison only from the quickest exchanges.
     if rtt <= best + best / 4 {
@@ -461,23 +490,57 @@ fn on_pong(a: &Shared, p: &[u8], now: u64) {
     }
 }
 
-#[derive(Default)]
-struct Lat(Vec<f64>);
-impl Lat {
-    fn show(&mut self) -> String {
-        if self.0.is_empty() {
-            return "-".into();
-        }
-        self.0.sort_by(f64::total_cmp);
-        let q = |p: f64| self.0[((self.0.len() - 1) as f64 * p) as usize];
-        let s = format!("{:.1}/{:.1}", q(0.5), q(0.99));
-        self.0.clear();
-        s
+fn show_pair(t: Option<(f64, f64)>) -> String {
+    t.map_or("-".into(), |(m, w)| format!("{m:.1}/{w:.1}"))
+}
+
+/// Turns running totals into what happened since the last look.
+struct Meter {
+    host: Option<HostTotals>,
+    cpu: (u64, u64),
+    wire: u64,
+    packets: (u64, u64),
+    dropouts: u32,
+}
+
+impl Meter {
+    fn new() -> Meter {
+        Meter { host: None, cpu: cpu_times(), wire: 0, packets: (0, 0), dropouts: 0 }
+    }
+
+    /// Fills in all that the display loop does not count itself.
+    fn read(&mut self, a: &Shared, s: &mut Second) {
+        let host = *a.host.lock().unwrap();
+        s.host = host.zip(self.host).and_then(|(new, old)| new.since(&old));
+        s.host_talks = host.is_some();
+        self.host = host;
+        let cpu = cpu_times();
+        s.cpu = diag::load(std::mem::replace(&mut self.cpu, cpu), cpu);
+        let wire = a.wire_bytes.load(Relaxed);
+        s.wire_bytes = wire - std::mem::replace(&mut self.wire, wire);
+        let now = (a.packets.load(Relaxed), a.packets_sent.load(Relaxed));
+        // Both start over with a new session.
+        let old = std::mem::replace(&mut self.packets, now);
+        let old = if now.1 < old.1 { (0, 0) } else { old };
+        s.packets = now.0.saturating_sub(old.0);
+        s.lost = (now.1 - old.1).saturating_sub(s.packets);
+        s.ping = a.pings.lock().unwrap().take();
+        s.input = a.acks.lock().unwrap().take();
+        s.sound = a.sound.info().map(|(ms, all)| {
+            let old = std::mem::replace(&mut self.dropouts, all);
+            (ms, all, if all < old { all } else { all - old })
+        });
+        s.video = unpack(a.video.load(Relaxed));
+        s.window = unpack(a.window.load(Relaxed));
     }
 }
 
+/// How many frames the chart in the panel covers.
+const CHART: usize = 240;
+
+#[allow(clippy::too_many_arguments)]
 fn render_loop(
-    a: &Shared, hwnd: HWND, frames: Receiver<(Message, u64)>, vsync: bool, stats: bool, dump: Option<String>,
+    a: &Shared, hwnd: HWND, frames: Receiver<(Message, u64)>, hello: Hello, vsync: bool, stats: bool, dump: Option<String>,
     secs: Option<u64>,
 ) -> Result<()> {
     let gpu = Gpu::any_hardware()?;
@@ -488,7 +551,11 @@ fn render_loop(
     let mut last: Option<usize> = None;
     let (mut since, mut shown, mut bytes, mut total_shown) = (started, 0u64, 0u64, 0u64);
     let (mut arrive, mut glass, mut worst_gap, mut prev) = (Lat::default(), Lat::default(), 0u64, 0u64);
+    let (mut here, mut skipped, mut meter) = (Lat::default(), 0u64, Meter::new());
+    let (mut chart, mut panel) = (VecDeque::<f32>::new(), false);
+    let mut lines = vec![diag::Line("", "Measuring...".into(), diag::Grade::Plain)];
     let mut dump = dump;
+    let dump_at = started + secs.map_or(1_500_000, |s| (s * 1_000_000).saturating_sub(1_000_000));
     let mut next = None;
     while !a.stop.load(Relaxed) {
         let (w, h) = unpack(a.window.load(Relaxed));
@@ -503,20 +570,45 @@ fn render_loop(
             a.quit();
             break;
         }
-        if now - since > 1_000_000 {
+        let turned = a.diag.load(Relaxed) != panel;
+        let due = now - since > 1_000_000;
+        if due {
+            let mut s = Second {
+                secs: (now - since) as f64 / 1e6, shown, skipped, delay: glass.take(), here: here.take(),
+                max_fps: hello.fps as u32, max_mbps: hello.kbps / 1000, ..Default::default()
+            };
+            meter.read(a, &mut s);
+            lines = s.lines();
             if stats {
                 println!(
                     "client: {:5.1} fps  {:6.1} Mbit/s  rtt {:.2} ms  capture-to-arrival {} ms  capture-to-present {} ms (median/p99)  longest gap {:.1} ms  {}",
                     shown as f64 * 1e6 / (now - since) as f64,
                     bytes as f64 * 8.0 / (now - since) as f64,
                     a.rtt.load(Relaxed) as f64 / 1000.0,
-                    arrive.show(),
-                    glass.show(),
+                    show_pair(arrive.take()),
+                    show_pair(s.delay),
                     worst_gap as f64 / 1000.0,
                     a.sound.stats(),
                 );
             }
-            (since, shown, bytes, worst_gap) = (now, 0, 0, 0);
+            arrive.take();
+            (since, shown, bytes, worst_gap, skipped) = (now, 0, 0, 0, 0);
+        }
+        if turned || (due && panel) {
+            panel = a.diag.load(Relaxed);
+            if panel {
+                let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96) as i32;
+                // Never worth losing the connection over.
+                let image = diag::draw(&lines, chart.make_contiguous(), dpi).ok();
+                out.set_panel(image.as_ref())?;
+            } else {
+                out.set_panel(None)?;
+            }
+            // With a still picture nothing else would bring it to the screen.
+            if let Some(s) = last.filter(|_| now - prev > 30_000) {
+                let snap = if now > dump_at { dump.take() } else { None };
+                out.show(&dec, s, snap.as_deref(), false)?;
+            }
         }
         let (m, at) = match next.take() {
             Some(m) => m,
@@ -555,10 +647,11 @@ fn render_loop(
         // Behind? Decode on and show only the newest picture.
         next = frames.try_recv().ok();
         if next.as_ref().is_some_and(|(m, _)| m.kind != K_CURSOR) {
+            skipped += 1;
             continue;
         }
-        let snap = if now_us() - started > 1_500_000 { dump.take() } else { None };
-        out.show(&dec, last.unwrap(), snap.as_deref(), stats)?;
+        let snap = if now_us() > dump_at { dump.take() } else { None };
+        out.show(&dec, last.unwrap(), snap.as_deref(), stats || panel)?;
         let now = now_us();
         a.beat.store(now, Relaxed);
         a.picture.store(true, Relaxed);
@@ -566,8 +659,14 @@ fn render_loop(
             a.post(WM_PICTURE);
         }
         let taken = m.ts as i64 - a.offset.load(Relaxed);
-        arrive.0.push((at as i64 - taken) as f64 / 1000.0);
-        glass.0.push((now as i64 - taken) as f64 / 1000.0);
+        arrive.push((at as i64 - taken) as f64 / 1000.0);
+        let delay = (now as i64 - taken) as f64 / 1000.0;
+        glass.push(delay);
+        here.push((now - at) as f64 / 1000.0);
+        if chart.len() == CHART {
+            chart.pop_front();
+        }
+        chart.push_back(delay as f32);
         if prev != 0 {
             worst_gap = worst_gap.max(now - prev);
         }
@@ -733,7 +832,7 @@ fn on_key(a: &Shared, vk: u16, scan: u16, ext: bool, down: bool) {
         }
         *m
     };
-    if m.ctrl != 0 && m.alt != 0 && m.shift != 0 && matches!(k, VK_Q | VK_I | VK_M | VK_F) {
+    if m.ctrl != 0 && m.alt != 0 && m.shift != 0 && matches!(k, VK_Q | VK_I | VK_M | VK_F | VK_D) {
         if down {
             a.send_input(Ev::ReleaseAll);
             let h = HWND(a.hwnd.load(Relaxed) as *mut _);
@@ -859,7 +958,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             if a.input_on {
                 HINTING.store(true, Relaxed);
-                show_note(h, "Ctrl+Alt+Shift+Q disconnects");
+                show_note(h, "Ctrl+Alt+Shift+Q disconnects, Ctrl+Alt+Shift+D shows diagnostics");
                 SetTimer(Some(h), HINT_TIMER, 4000, None);
             }
         }
@@ -909,6 +1008,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             VK_M => set_relative(a, h, a.live.load(Relaxed) && !a.relative.load(Relaxed)),
             VK_F => toggle_fullscreen(h),
+            VK_D => {
+                a.diag.fetch_xor(true, Relaxed);
+            }
             _ => {}
         },
         WM_SETFOCUS => a.focused.store(true, Relaxed),
