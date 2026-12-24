@@ -3,6 +3,7 @@ name = "craftsec"
 version = "0.1.0"
 edition = "2021"
 description = "Low-latency GPU remote desktop for the LAN"
+license = "MIT"
 
 [dependencies]
 anyhow = "1"

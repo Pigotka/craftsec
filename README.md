@@ -49,3 +49,8 @@ Benchmark without a second PC:
 
     craftsec host --bind 127.0.0.1:47811 --test 5120x1440@120 --dry-input --stats
     craftsec connect 127.0.0.1:47811 --no-input --windowed 1600x450 --fps 120 --seconds 10 --stats
+
+## License
+
+[MIT](LICENSE). The NVENC bindings in `src/nv` come from the `nvidia-video-codec-sdk` crate, also MIT, with
+[their own notice](src/nv/LICENSE-nvidia-video-codec-sdk).
