@@ -49,6 +49,9 @@ pub const FRAG_PAY: usize = MAX_PLAIN - FRAG_HDR;
 pub const K_VIDEO_KEY: u8 = 1;
 pub const K_VIDEO: u8 = 2;
 pub const K_CURSOR: u8 = 3;
+/// Colour details of the video frame before it (see `colour`).
+pub const K_DETAIL_KEY: u8 = 4;
+pub const K_DETAIL: u8 = 5;
 
 pub fn u16_at(b: &[u8], o: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?))
@@ -68,6 +71,8 @@ pub const SLOW_KBPS: u32 = 25_000;
 pub struct Hello {
     pub fps: u16,
     pub kbps: u32,
+    /// It can put colour details to use.
+    pub detail: bool,
 }
 
 impl Hello {
@@ -75,6 +80,7 @@ impl Hello {
         let mut v = VERSION.to_le_bytes().to_vec();
         v.extend(self.fps.to_le_bytes());
         v.extend(self.kbps.to_le_bytes());
+        v.push(self.detail as u8);
         v
     }
     pub fn decode(b: &[u8]) -> Option<Hello> {
@@ -84,6 +90,7 @@ impl Hello {
         Some(Hello {
             fps: u16_at(b, 2)?.clamp(10, 500),
             kbps: u32_at(b, 4)?.clamp(1_000, 800_000),
+            detail: b.get(8) == Some(&1),
         })
     }
 }
@@ -159,7 +166,9 @@ mod tests {
     }
     #[test]
     fn hello_round_trip() {
-        let h = Hello { fps: 120, kbps: 80_000 };
+        let h = Hello { fps: 120, kbps: 80_000, detail: true };
+        // Older clients say nothing about details.
+        assert_eq!(Hello::decode(&h.encode()[..8]), Some(Hello { detail: false, ..h }));
         assert_eq!(Hello::decode(&h.encode()), Some(h));
         assert_eq!(Hello::decode(&[9, 9]), None);
     }

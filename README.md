@@ -124,6 +124,7 @@ The chart shows the delay of the latest frames. Few or no frames per second are 
 
 | Problem | Try |
 |---|---|
+| Coloured text looks smeared | Use version 0.3.1 or newer on both PCs. For the sharpest text, use full screen on a monitor with the host's resolution, so that nothing is scaled. |
 | "No answer" when connecting | Run `craftsec status` on the host to see if it is shared. Both PCs need the same `craftsec.key`. |
 | "No picture to send" | The host needs an active display on its NVIDIA card. Close any Remote Desktop session to it. |
 | No sound | The host needs an active sound output, even if nothing is plugged into it. |
@@ -134,13 +135,15 @@ The host writes a log to `host.log` in `Program Files\craftsec`.
 ## How it works
 
 Host: desktop duplication -> NVENC HEVC (no B-frames, endless GOP, one-frame rate buffer) -> encrypted UDP.
-Client: UDP -> D3D11 video decoder -> video processor -> tearing present. Raw frames stay in video memory on both ends.
+Client: UDP -> D3D11 video decoder -> shader -> tearing present. Raw frames stay in video memory on both ends.
 
 - `net.rs`: Noise handshake with the shared key, AES-GCM per packet, selective retransmission of lost fragments.
 - `client.rs`: a low-level keyboard hook takes every key while the window has focus. Input events are repeated until the
   host confirms them and replayed exactly once, in order.
 - The mouse cursor is drawn by the client from the host's cursor shape, so it moves without network delay.
 - `capture.rs`: capture has its own D3D device, because `AcquireNextFrame` holds the device lock while it waits.
+- `colour.rs`: video has colour at half the resolution, which smears coloured text. A second, small video stream carries what
+  is missing. It is sent when the image comes to rest, and five times a second for the resting parts while others move.
 - `clip.rs`: clipboard transfer in acknowledged chunks beside the video, limited to about 200 Mbit/s, or to half the data
   limit on slow networks.
 - `throttle.rs`: the client watches losses and how long packets queue, and tells the host how much data to send.
@@ -151,7 +154,7 @@ Client: UDP -> D3D11 video decoder -> video processor -> tearing present. Raw fr
   unevenly, and plays minimally faster or slower to match the host's clock.
 - `service.rs`: keeps a SYSTEM host in the session that owns the screen; the client reconnects when that changes.
 
-Not there yet: microphone, copying files, AMD/Intel hosts, HDR, 4:4:4 colour, several monitors at once.
+Not there yet: microphone, copying files, AMD/Intel hosts, HDR, several monitors at once.
 
 ## Develop
 

@@ -630,6 +630,8 @@ fn render_loop(
     let (mut arrive, mut glass, mut worst_gap, mut prev) = (Lat::default(), Lat::default(), 0u64, 0u64);
     let (mut here, mut skipped, mut meter) = (Lat::default(), 0u64, Meter::new());
     let (mut chart, mut panel) = (VecDeque::<f32>::new(), false);
+    // Colour details have a decoder of their own, once there are any.
+    let (mut more, mut detailed) = (None::<Decoder>, 0u64);
     let mut lines = vec![diag::Line("", "Measuring...".into(), diag::Grade::Plain)];
     let mut dump = dump;
     let dump_at = started + secs.map_or(1_500_000, |s| (s * 1_000_000).saturating_sub(1_000_000));
@@ -652,7 +654,7 @@ fn render_loop(
         if due {
             let mut s = Second {
                 secs: (now - since) as f64 / 1e6, shown, skipped, delay: glass.take(), here: here.take(),
-                max_fps: hello.fps as u32, max_mbps: hello.kbps / 1000, ..Default::default()
+                detailed: std::mem::take(&mut detailed), max_fps: hello.fps as u32, max_mbps: hello.kbps / 1000, ..Default::default()
             };
             meter.read(a, &mut s);
             lines = s.lines();
@@ -709,6 +711,36 @@ fn render_loop(
             continue;
         }
         bytes += m.data.len() as u64;
+        if m.kind == K_DETAIL || m.kind == K_DETAIL_KEY {
+            if more.is_none() {
+                more = Some(Decoder::new(&gpu)?);
+            }
+            let d = more.as_mut().unwrap();
+            match (d.decode(&m.data), last) {
+                (Ok(s), Some(video)) => {
+                    out.set_detail(&dec, video, d, s);
+                    detailed += 1;
+                }
+                (Err(e), _) => {
+                    println!("decoder: {e:#}; asking for fresh colours");
+                    a.rx.lock().unwrap().restart();
+                    while frames.try_recv().is_ok() {}
+                    continue;
+                }
+                _ => {}
+            }
+            // A newer picture shows them anyway.
+            next = frames.try_recv().ok();
+            if next.is_none() {
+                let snap = if now_us() > dump_at { dump.take() } else { None };
+                out.show(&dec, last.unwrap_or(0), snap.as_deref(), false)?;
+                a.beat.store(now_us(), Relaxed);
+            }
+            continue;
+        }
+        if m.kind == K_VIDEO_KEY {
+            out.drop_detail();
+        }
         match dec.decode(&m.data) {
             Ok(s) => last = Some(s),
             Err(e) => {
@@ -724,7 +756,7 @@ fn render_loop(
         }
         // Behind? Decode on and show only the newest picture.
         next = frames.try_recv().ok();
-        if next.as_ref().is_some_and(|(m, _)| m.kind != K_CURSOR) {
+        if next.as_ref().is_some_and(|(m, _)| m.kind == K_VIDEO || m.kind == K_VIDEO_KEY) {
             skipped += 1;
             continue;
         }

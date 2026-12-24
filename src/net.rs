@@ -217,7 +217,7 @@ pub fn probe(peer: SocketAddr, key: &Key, older: bool) -> Result<Answer> {
     let any = if peer.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
     let sock = UdpSocket::bind(any)?;
     sock.set_read_timeout(Some(std::time::Duration::from_millis(100)))?;
-    let mut d = Dialing::new(peer, key, Hello { fps: 60, kbps: 1000 })?;
+    let mut d = Dialing::new(peer, key, Hello { fps: 60, kbps: 1000, detail: false })?;
     let mut buf = [0u8; 2048];
     let hello = d.msg.clone();
     d.msg[0] = P_PROBE;
@@ -619,7 +619,7 @@ pub mod tests {
             b2.send_to(&reply, from).unwrap();
             s
         });
-        let c = connect(a.clone(), addr, &key, Hello { fps: 144, kbps: 50_000 }).unwrap();
+        let c = connect(a.clone(), addr, &key, Hello { fps: 144, kbps: 50_000, detail: true }).unwrap();
         (Arc::new(c), Arc::new(t.join().unwrap()), a, b)
     }
 
@@ -646,7 +646,7 @@ pub mod tests {
         let mut hs = Builder::new(NOISE.parse().unwrap()).psk(0, &[1; 32]).unwrap().build_initiator().unwrap();
         let mut m = vec![P_HELLO, 0, 0, 0, 0];
         let mut o = [0u8; 256];
-        let n = hs.write_message(&Hello { fps: 60, kbps: 9000 }.encode(), &mut o).unwrap();
+        let n = hs.write_message(&Hello { fps: 60, kbps: 9000, detail: false }.encode(), &mut o).unwrap();
         m.extend(&o[..n]);
         assert!(accept(&a, "127.0.0.1:9".parse().unwrap(), &[2; 32], &m).is_err());
     }

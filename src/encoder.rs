@@ -10,7 +10,7 @@ use std::ptr::{addr_of_mut, null_mut};
 use std::sync::Mutex;
 use windows::core::{s, w, Interface};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_BIND_RENDER_TARGET};
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
 pub const INPUTS: usize = 4;
@@ -56,7 +56,7 @@ impl<T> Raw<T> {
 }
 
 impl Encoder {
-    pub fn new(gpu: &Gpu, w: u32, h: u32, fps: u32, kbps: u32) -> Result<Encoder> {
+    pub fn new(gpu: &Gpu, w: u32, h: u32, fps: u32, kbps: u32, inputs: usize, outputs: usize) -> Result<Encoder> {
         type Create = unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS;
         let mut list = Raw::<NV_ENCODE_API_FUNCTION_LIST>::new();
         let f = unsafe {
@@ -147,8 +147,8 @@ impl Encoder {
             .with_context(|| format!("HEVC {w}x{h} at {fps} fps"))?;
         e.setup = Some(Mutex::new((pre, init)));
 
-        for _ in 0..INPUTS {
-            let t = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 1, D3D11_BIND_RENDER_TARGET, false)?;
+        for _ in 0..inputs {
+            let t = gpu.texture(w, h, DXGI_FORMAT_NV12, 1, D3D11_BIND_RENDER_TARGET, false)?;
             let mut r = Raw::<NV_ENC_REGISTER_RESOURCE>::new();
             unsafe {
                 let p = r.p();
@@ -157,14 +157,14 @@ impl Encoder {
                 (*p).width = w;
                 (*p).height = h;
                 (*p).resourceToRegister = t.as_raw();
-                (*p).bufferFormat = NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB;
+                (*p).bufferFormat = NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12;
                 (*p).bufferUsage = NV_ENC_BUFFER_USAGE::NV_ENC_INPUT_IMAGE;
             }
             call!(e, nvEncRegisterResource(e.enc, r.p()))?;
             e.regs.push(unsafe { (*r.p()).registeredResource });
             e.inputs.push(t);
         }
-        for _ in 0..OUTPUTS {
+        for _ in 0..outputs {
             let mut b = Raw::<NV_ENC_CREATE_BITSTREAM_BUFFER>::new();
             unsafe { (*b.p()).version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER };
             call!(e, nvEncCreateBitstreamBuffer(e.enc, b.p()))?;

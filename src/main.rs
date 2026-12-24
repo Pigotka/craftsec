@@ -1,6 +1,7 @@
 mod capture;
 mod client;
 mod clip;
+mod colour;
 mod decoder;
 mod diag;
 mod encoder;
@@ -52,7 +53,7 @@ OPTIONS
 
 FOR TESTING
   craftsec host [--display N] [--bind ADDR:PORT] [--stats]   share only while this window is open
-  host --test WxH@FPS --dry-input --drop N --fault SECOND; connect --no-input --background --drop N --seconds N --dump FILE.bmp
+  host --test WxH@FPS [--text] --dry-input --drop N --fault SECOND; connect --no-input --background --plain-colour --drop N --seconds N --dump FILE.bmp
   gui [--list FILE] [--background]
 ";
 
@@ -209,6 +210,7 @@ fn run() -> Result<()> {
                 key: net::load_key(&key_path)?,
                 display: a.parse("--display")?.unwrap_or(0),
                 test,
+                text: a.flag("--text"),
                 dry_input: a.flag("--dry-input"),
                 drop_permille: a.parse("--drop")?.unwrap_or(0),
                 stats: a.flag("--stats"),
@@ -242,6 +244,7 @@ fn run() -> Result<()> {
             let hello = proto::Hello {
                 fps: a.parse("--fps")?.unwrap_or_else(refresh_rate),
                 kbps: a.parse::<u32>("--mbps")?.unwrap_or(80).clamp(1, 800) * 1000,
+                detail: !a.flag("--plain-colour"),
             };
             let mut o = client::Opts {
                 peer: SocketAddr::from(([0, 0, 0, 0], 0)),

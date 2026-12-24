@@ -2,6 +2,7 @@
 
 use crate::capture::*;
 use crate::clip;
+use crate::colour::{self, Split};
 use crate::diag::{cpu_times, HostTotals};
 use crate::encoder::*;
 use crate::gfx::*;
@@ -17,6 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
 
 #[derive(Clone)]
@@ -26,6 +29,7 @@ pub struct Opts {
     pub display: usize,
     /// Synthetic source: width, height, fps.
     pub test: Option<(u32, u32, u32)>,
+    pub text: bool,
     pub dry_input: bool,
     pub drop_permille: u32,
     pub stats: bool,
@@ -318,6 +322,8 @@ struct Job {
     key: bool,
     ts: u64,
     submitted: u64,
+    /// Colour details instead of a video frame.
+    detail: bool,
 }
 
 fn stream(o: &Opts, sh: &Arc<Shared>) -> Result<()> {
@@ -326,17 +332,22 @@ fn stream(o: &Opts, sh: &Arc<Shared>) -> Result<()> {
     // The lock screen is a different desktop; follow the user there if we may.
     attach_input_desktop();
     let mut src: Box<dyn Source> = match o.test {
-        Some((w, h, fps)) => Box::new(TestPattern::new(w, h, fps)?),
+        Some((w, h, fps)) => Box::new(TestPattern::new(w, h, fps, o.text)?),
         None => Box::new(Desktop::open(o.display)?),
     };
     let (w, h) = src.size();
     *sh.rect.lock().unwrap() = src.rect();
     let fps = sh.hello.fps as u32;
-    let enc = Encoder::new(src.gpu(), w, h, fps, sh.hello.kbps)?;
+    let enc = Encoder::new(src.gpu(), w, h, fps, video_share(&sh.hello, sh.hello.kbps), INPUTS, OUTPUTS)?;
+    // Without it the picture is as good as ordinary video.
+    let detail = sh.hello.detail.then(|| Encoder::new(src.gpu(), w, h, DETAIL_FPS, sh.hello.kbps / DETAIL_SHARE, DETAILS, DETAILS));
+    let detail = detail.and_then(|d| d.map_err(|e| println!("No full colour: {e:#}")).ok());
     println!("Capturing the screen at {w}x{h}.");
 
     let (free_tx, free_rx) = channel();
     (0..OUTPUTS).for_each(|i| free_tx.send(i).unwrap());
+    let (spare_tx, spare_rx) = channel();
+    (0..DETAILS).for_each(|i| spare_tx.send(i).unwrap());
     let (job_tx, job_rx) = channel::<Job>();
     let busy: [AtomicBool; INPUTS] = Default::default();
     let failed = AtomicBool::new(false);
@@ -344,14 +355,64 @@ fn stream(o: &Opts, sh: &Arc<Shared>) -> Result<()> {
     std::thread::scope(|sc| {
         let out = sc.spawn(|| {
             boost_thread();
-            let r = collect(o, sh, &enc, &busy, job_rx, free_tx);
+            let r = collect(o, sh, &enc, detail.as_ref(), &busy, job_rx, free_tx, spare_tx);
             failed.store(true, Relaxed);
             r
         });
         // `job_tx` moves in, so the collector ends when capture does.
-        let r = capture_loop(o, sh, src.as_mut(), &enc, &busy, &failed, job_tx, free_rx, fps, &|| faulty(o));
+        let r = capture_loop(o, sh, src.as_mut(), &enc, detail.as_ref(), &busy, &failed, job_tx, free_rx, spare_rx, fps, &|| faulty(o));
         out.join().unwrap().and(r)
     })
+}
+
+/// Part of the data rate for colour details, how many a second it is meant for,
+/// and how many can be under way.
+const DETAIL_SHARE: u32 = 5;
+const DETAIL_FPS: u32 = 10;
+const DETAILS: usize = 2;
+
+fn video_share(h: &Hello, kbps: u32) -> u32 {
+    if h.detail { kbps - kbps / DETAIL_SHARE } else { kbps }
+}
+
+/// Decides when colour details are worth sending: soon after the image comes to
+/// rest, a few times more as the video gets sharper, and now and then in
+/// between, for the parts that rest while others move.
+struct DetailPlan {
+    /// Without a new image for this long, the screen rests.
+    rest: u64,
+    key: bool,
+    /// The image is not the one the last details were for.
+    stale: bool,
+    changed_at: u64,
+    sent_at: u64,
+    left: u32,
+}
+
+impl DetailPlan {
+    fn new(fps: u32) -> DetailPlan {
+        let rest = (2_500_000 / fps as u64).max(25_000);
+        DetailPlan { rest, key: true, stale: false, changed_at: 0, sent_at: 0, left: 0 }
+    }
+    fn changed(&mut self, now: u64) {
+        (self.stale, self.changed_at, self.left) = (true, now, 4);
+    }
+    /// `sharp`: the video has no repeats left to send for this image.
+    fn due(&self, now: u64, sharp: bool) -> bool {
+        let since = now.saturating_sub(self.sent_at);
+        let rests = now.saturating_sub(self.changed_at) > self.rest;
+        match (self.left, rests) {
+            (0, _) => false,
+            (_, false) => self.stale && since > 200_000,
+            // The last one waits for the final video frame.
+            (1, true) => sharp && since > 70_000,
+            _ => self.stale || since > 70_000,
+        }
+    }
+    fn sent(&mut self, now: u64) {
+        (self.key, self.stale, self.sent_at) = (false, false, now);
+        self.left -= 1;
+    }
 }
 
 /// Keeps to the client's frame rate limit. A display that runs at the same rate
@@ -379,9 +440,36 @@ impl Pace {
 
 #[allow(clippy::too_many_arguments)]
 fn capture_loop(
-    o: &Opts, sh: &Shared, src: &mut dyn Source, enc: &Encoder, busy: &[AtomicBool; INPUTS], failed: &AtomicBool,
-    jobs: Sender<Job>, free: Receiver<usize>, fps: u32, faulty: &dyn Fn() -> bool,
+    o: &Opts, sh: &Shared, src: &mut dyn Source, enc: &Encoder, detail: Option<&Encoder>, busy: &[AtomicBool; INPUTS],
+    failed: &AtomicBool, jobs: Sender<Job>, free: Receiver<usize>, spare: Receiver<usize>, fps: u32, faulty: &dyn Fn() -> bool,
 ) -> Result<()> {
+    // Images of the screen, and the same ones turned into video by us, because
+    // the details have to match exactly how the colours were averaged.
+    let ((w, h), gpu) = (src.size(), src.gpu().clone());
+    let split = Split::new(&gpu, w, h)?;
+    let (mut shots, mut views) = (vec![], vec![]);
+    for _ in 0..INPUTS {
+        let t = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 1, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, false)?;
+        let mut v = None;
+        unsafe { gpu.dev.CreateShaderResourceView(&t, None, Some(&mut v))? };
+        shots.push(t);
+        views.push(v.context("view of the screen")?);
+    }
+    let video = enc.inputs.iter().map(|t| colour::targets(&gpu, t)).collect::<Result<Vec<_>>>()?;
+    let planes = detail.map(|d| d.inputs.iter().map(|t| colour::targets(&gpu, t)).collect::<Result<Vec<_>>>()).transpose()?;
+    let mut plan = DetailPlan::new(fps);
+    let add_detail = |plan: &mut DetailPlan, last: Option<usize>, sharp: bool| -> Result<()> {
+        let (Some(d), Some(planes), Some(l), now) = (detail, &planes, last, now_us()) else { return Ok(()) };
+        if plan.due(now, sharp) {
+            if let Ok(out) = spare.try_recv() {
+                split.detail(&views[l], &planes[out]);
+                let mapped = d.submit(out, out, plan.key, now)?;
+                let _ = jobs.send(Job { out, input: l, mapped, key: plan.key, ts: now, submitted: now, detail: true });
+                plan.sent(now);
+            }
+        }
+        Ok(())
+    };
     let mut pace = Pace::new(fps);
     let (mut cur, mut last) = (0usize, None::<usize>);
     let (mut fresh, mut ts, mut refine) = (false, 0u64, 0u32);
@@ -396,8 +484,8 @@ fn capture_loop(
         }
         let due = pace.due(fresh);
         let idle = !(fresh || refine > 0 || (key && last.is_some()));
-        let wait = if idle { 20 } else { (due.saturating_sub(now_us()) / 1000).min(20) as u32 };
-        match src.grab(wait, &enc.inputs[cur])? {
+        let wait = if idle { if plan.left > 0 { 5 } else { 20 } } else { (due.saturating_sub(now_us()) / 1000).min(20) as u32 };
+        match src.grab(wait, &shots[cur])? {
             Grab::New(t) => {
                 (fresh, ts) = (true, t);
                 sh.pictures.fetch_add(1, Relaxed);
@@ -423,6 +511,10 @@ fn capture_loop(
                 *p = why.into();
             }
         }
+        // A new image goes first; its details may follow right behind it.
+        if !key && !(fresh && now >= pace.due(true)) {
+            add_detail(&mut plan, last, refine == 0)?;
+        }
         let input = if fresh && now >= pace.due(true) {
             cur
         } else if !fresh && (key || refine > 0) && now >= pace.due(false) {
@@ -436,29 +528,37 @@ fn capture_loop(
         let want = sh.kbps.load(Relaxed);
         if want.abs_diff(kbps) > kbps / 40 || (want != kbps && want == sh.hello.kbps) {
             // Without it the picture is late on a slow network, but still there.
-            if let Err(e) = enc.set_rate(want) {
+            let more = detail.map_or(Ok(()), |d| d.set_rate(want / DETAIL_SHARE));
+            if let Err(e) = enc.set_rate(video_share(&sh.hello, want)).and(more) {
                 println!("The data rate cannot be changed: {e:#}");
             }
             kbps = want;
         }
         busy[input].store(true, Release);
         let submitted = now_us();
+        if input == cur {
+            split.video(&views[input], &video[input]);
+        }
         let mapped = enc.submit(input, out, key, ts)?;
-        if jobs.send(Job { out, input, mapped, key, ts, submitted }).is_err() {
+        if jobs.send(Job { out, input, mapped, key, ts, submitted, detail: false }).is_err() {
             break;
         }
         if key {
             key_at = submitted;
             key = false;
+            plan.key = true;
+            plan.changed(submitted);
             refine = REFINE;
         }
         pace.sent(submitted);
         if fresh {
             fresh = false;
             refine = REFINE;
+            plan.changed(submitted);
             last = Some(input);
             // One more input than outputs, plus `last`: there is always a free one.
             cur = (0..INPUTS).find(|i| Some(*i) != last && !busy[*i].load(Acquire)).unwrap_or(cur);
+            add_detail(&mut plan, last, false)?;
         } else {
             refine = refine.saturating_sub(1);
         }
@@ -466,11 +566,20 @@ fn capture_loop(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect(
-    o: &Opts, sh: &Shared, enc: &Encoder, busy: &[AtomicBool; INPUTS], jobs: Receiver<Job>, free: Sender<usize>,
+    o: &Opts, sh: &Shared, enc: &Encoder, detail: Option<&Encoder>, busy: &[AtomicBool; INPUTS], jobs: Receiver<Job>,
+    free: Sender<usize>, spare: Sender<usize>,
 ) -> Result<()> {
     let (mut n, mut bytes, mut t_enc, mut t_send, mut since) = (0u64, 0u64, 0u64, 0u64, now_us());
     for j in jobs {
+        if let (true, Some(d)) = (j.detail, detail) {
+            let data = d.finish(j.out, j.mapped).context("encoding colours")?;
+            let _ = spare.send(j.out);
+            bytes += data.len() as u64;
+            sh.tx.send(if j.key { K_DETAIL_KEY } else { K_DETAIL }, j.ts, data);
+            continue;
+        }
         let data = enc.finish(j.out, j.mapped).context("encoding")?;
         let done = now_us();
         busy[j.input].store(false, Release);
@@ -538,6 +647,29 @@ mod tests {
             }
         }
         (n as f64 / 20.0, worst)
+    }
+
+    #[test]
+    fn details_follow_rest_and_stay_rare_in_motion() {
+        let run = |moving: &dyn Fn(u64) -> bool, ms: u64| {
+            let (mut p, mut at) = (DetailPlan::new(144), vec![]);
+            for t in 1000..1000 + ms {
+                let now = t * 1000;
+                if moving(t - 1000) {
+                    p.changed(now);
+                }
+                if p.due(now, now - p.changed_at > 150_000) {
+                    p.sent(now);
+                    at.push(t - 1000);
+                }
+            }
+            at
+        };
+        let once = run(&|t| t == 0, 5000);
+        assert!(once.len() == 4 && once[0] <= 26 && once[3] >= 150 && once[3] < 400, "{once:?}");
+        let always = run(&|t| t % 7 == 0, 5000);
+        assert!((20..=26).contains(&always.len()), "{}", always.len());
+        assert_eq!(run(&|_| false, 1000).len(), 0);
     }
 
     #[test]

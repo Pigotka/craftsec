@@ -102,6 +102,8 @@ pub struct Second {
     pub secs: f64,
     pub shown: u64,
     pub skipped: u64,
+    /// How often full colours came.
+    pub detailed: u64,
     pub wire_bytes: u64,
     pub packets: u64,
     pub lost: u64,
@@ -173,6 +175,9 @@ impl Second {
         v.push(Line("Picture", format!("{vw}x{vh}{}", if same { String::new() } else { format!(" in a {ww}x{wh} window") }), Plain));
 
         let mut s = format!("{:.0} per second, at most {}", self.shown as f64 / secs, self.max_fps);
+        if self.detailed > 0 {
+            s += &format!(", full colour sent {:.0} times", self.detailed as f64 / secs);
+        }
         if self.shown == 0 {
             s = "0, the picture is not changing".into();
         } else if self.skipped > 0 {

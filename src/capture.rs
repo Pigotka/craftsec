@@ -209,6 +209,8 @@ pub struct TestPattern {
     next: u64,
     n: u64,
     detail: ID3D11Texture2D,
+    /// Coloured text that stands still, with one moving square, instead.
+    text: bool,
 }
 
 pub const PATCHES: [[u8; 3]; 8] = [
@@ -218,7 +220,7 @@ pub const PATCHES: [[u8; 3]; 8] = [
 pub const PATCH: u32 = 64;
 
 impl TestPattern {
-    pub fn new(w: u32, h: u32, fps: u32) -> Result<Self> {
+    pub fn new(w: u32, h: u32, fps: u32, text: bool) -> Result<Self> {
         let gpu = Gpu::nvidia()?;
         let ctx1 = gpu.ctx.cast()?;
         // Lines of random 2x2 dots with gaps, twice as wide so it can scroll.
@@ -239,7 +241,12 @@ impl TestPattern {
         }
         let detail = gpu.texture(w * 2, h, DXGI_FORMAT_B8G8R8A8_UNORM, 1, D3D11_BIND_SHADER_RESOURCE, false)?;
         unsafe { gpu.ctx.UpdateSubresource(&detail, 0, None, px.as_ptr() as *const _, w * 8, 0) };
-        Ok(TestPattern { gpu, ctx1, size: (w, h), step_us: 1_000_000 / fps as u64, next: now_us(), n: 0, detail })
+        if text {
+            let page = crate::colour::text_page(w as i32, h as i32)?;
+            let bx = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+            unsafe { gpu.ctx.UpdateSubresource(&detail, 0, Some(&bx), page.as_ptr() as *const _, w * 4, 0) };
+        }
+        Ok(TestPattern { gpu, ctx1, size: (w, h), step_us: 1_000_000 / fps as u64, next: now_us(), n: 0, detail, text })
     }
 }
 
@@ -273,6 +280,13 @@ impl Source for TestPattern {
             let fill = |c: [f32; 3], r: &[RECT]| {
                 self.ctx1.ClearView(&v, &[c[0], c[1], c[2], 1.0], Some(r));
             };
+            if self.text {
+                let bx = D3D11_BOX { left: 0, top: 0, front: 0, right: self.size.0, bottom: self.size.1, back: 1 };
+                self.gpu.ctx.CopySubresourceRegion(dst, 0, 0, 0, 0, &self.detail, 0, Some(&bx));
+                let x = w - 100 + (self.n % 60) as i32;
+                fill([0.9, 0.2, 0.1], &[RECT { left: x, top: h - 40, right: x + 40, bottom: h }]);
+                return Ok(Grab::New(ts));
+            }
             let x = (self.n * 6 % w as u64) as u32;
             let bx = D3D11_BOX { left: x, top: 0, front: 0, right: x + self.size.0, bottom: self.size.1, back: 1 };
             self.gpu.ctx.CopySubresourceRegion(dst, 0, 0, 0, 0, &self.detail, 0, Some(&bx));

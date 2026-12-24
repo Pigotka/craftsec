@@ -1,6 +1,8 @@
-//! Puts decoded surfaces on screen: NV12 to RGB and scaling through the GPU's
-//! video processor, then an immediate present.
+//! Puts decoded surfaces on screen: to RGB in full colour with a shader (see
+//! `colour`), scaling through the GPU's video processor if the window has
+//! another size, then an immediate present.
 
+use crate::colour::{self, Join};
 use crate::decoder::Decoder;
 use crate::diag::Image;
 use crate::gfx::*;
@@ -26,8 +28,54 @@ pub fn fit(vw: i32, vh: i32, ww: i32, wh: i32) -> RECT {
     RECT { left: x, top: y, right: x + w, bottom: y + h }
 }
 
+/// A video picture that shaders can read.
+struct Frame {
+    tex: ID3D11Texture2D,
+    planes: colour::Inputs,
+}
+
+/// What it takes to show full colour.
+struct Fine {
+    join: Join,
+    size: (u32, u32),
+    /// The current video, the video the details belong to, and the details.
+    now: Frame,
+    then: Frame,
+    more: Frame,
+    known: bool,
+    /// The result, if it still has to be scaled.
+    whole: ID3D11Texture2D,
+    whole_view: ID3D11RenderTargetView,
+}
+
+impl Fine {
+    fn new(gpu: &Gpu, w: u32, h: u32) -> Result<Fine> {
+        let frame = || -> Result<Frame> {
+            let tex = gpu.texture(w, h, DXGI_FORMAT_NV12, 1, D3D11_BIND_SHADER_RESOURCE, false)?;
+            Ok(Frame { planes: colour::inputs(gpu, &tex)?, tex })
+        };
+        let whole = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 1, D3D11_BIND_RENDER_TARGET, false)?;
+        let whole_view = view(gpu, &whole)?;
+        Ok(Fine { join: Join::new(gpu)?, size: (w, h), now: frame()?, then: frame()?, more: frame()?, known: false, whole, whole_view })
+    }
+
+    fn copy(&self, gpu: &Gpu, dec: &Decoder, surface: usize, to: &Frame) {
+        let part = D3D11_BOX { left: 0, top: 0, front: 0, right: self.size.0, bottom: self.size.1, back: 1 };
+        if let Some(t) = dec.texture() {
+            unsafe { gpu.ctx.CopySubresourceRegion(&to.tex, 0, 0, 0, 0, t, surface as u32, Some(&part)) };
+        }
+    }
+}
+
+fn view(gpu: &Gpu, t: &ID3D11Texture2D) -> Result<ID3D11RenderTargetView> {
+    let mut v = None;
+    unsafe { gpu.dev.CreateRenderTargetView(t, None, Some(&mut v))? };
+    v.context("view to draw on")
+}
+
 struct Pipe {
-    generation: u32,
+    /// Decoder generation, and whether it scales RGB from `Fine` instead.
+    source: (u32, bool),
     en: ID3D11VideoProcessorEnumerator,
     vp: ID3D11VideoProcessor,
     out: ID3D11VideoProcessorOutputView,
@@ -43,6 +91,9 @@ pub struct Renderer {
     size: (u32, u32),
     vsync: bool,
     pipe: Option<Pipe>,
+    fine: Option<Fine>,
+    /// The shaders do not work here; use ordinary video colours.
+    plain: bool,
     query: ID3D11Query,
     /// Drawn over the top left corner of every picture.
     panel: Option<(ID3D11Texture2D, u32, u32)>,
@@ -93,6 +144,8 @@ impl Renderer {
             size,
             vsync,
             pipe: None,
+            fine: None,
+            plain: false,
             query: query.unwrap(),
             panel: None,
         })
@@ -126,8 +179,41 @@ impl Renderer {
         Ok(())
     }
 
-    fn open_pipe(&mut self, dec: &Decoder, tex: &ID3D11Texture2D, pic: RECT) -> Result<()> {
-        if self.pipe.as_ref().is_some_and(|p| p.generation == dec.generation) {
+    /// Gets the shaders ready for this picture size. False if they do not work.
+    fn open_fine(&mut self, pic: RECT) -> bool {
+        let size = (pic.right as u32, pic.bottom as u32);
+        if !self.plain && self.fine.as_ref().is_none_or(|f| f.size != size) {
+            self.pipe = None;
+            match Fine::new(&self.gpu, size.0, size.1) {
+                Ok(f) => self.fine = Some(f),
+                Err(e) => {
+                    println!("No full colour on this PC: {e:#}");
+                    (self.fine, self.plain) = (None, true);
+                }
+            }
+        }
+        !self.plain
+    }
+
+    /// Takes over colour details that belong to the given video surface.
+    pub fn set_detail(&mut self, dec: &Decoder, surface: usize, more: &Decoder, detail: usize) {
+        let Some(pic) = dec.picture().filter(|p| more.picture() == Some(*p)) else { return };
+        if self.open_fine(pic) {
+            let f = self.fine.as_mut().unwrap();
+            f.copy(&self.gpu, dec, surface, &f.then);
+            f.copy(&self.gpu, more, detail, &f.more);
+            f.known = true;
+        }
+    }
+
+    pub fn drop_detail(&mut self) {
+        if let Some(f) = &mut self.fine {
+            f.known = false;
+        }
+    }
+
+    fn open_pipe(&mut self, source: (u32, bool), tex: &ID3D11Texture2D, pic: RECT) -> Result<()> {
+        if self.pipe.as_ref().is_some_and(|p| p.source == source) {
             return Ok(());
         }
         let rate = DXGI_RATIONAL { Numerator: 60, Denominator: 1 };
@@ -159,14 +245,16 @@ impl Renderer {
             c.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
             // Bit 2: BT.709 matrix. Bits 4-5 = 1: studio range 16-235.
             let yuv = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 1 << 2 | 1 << 4 };
-            c.VideoProcessorSetStreamColorSpace(&vp, 0, &yuv);
+            // All zero: RGB from 0 to 255.
+            let own = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
+            c.VideoProcessorSetStreamColorSpace(&vp, 0, if source.1 { &own } else { &yuv });
             let rgb = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 1 << 2 | 2 << 4 };
-            c.VideoProcessorSetOutputColorSpace(&vp, &rgb);
+            c.VideoProcessorSetOutputColorSpace(&vp, if source.1 { &own } else { &rgb });
             let dst = fit(pic.right, pic.bottom, self.size.0 as i32, self.size.1 as i32);
             c.VideoProcessorSetStreamSourceRect(&vp, 0, true, Some(&pic));
             c.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&dst));
             self.pipe = Some(Pipe {
-                generation: dec.generation,
+                source,
                 en,
                 vp,
                 out: out.unwrap(),
@@ -180,7 +268,34 @@ impl Renderer {
     /// GPU has finished so the caller can take an honest timestamp.
     pub fn show(&mut self, dec: &Decoder, surface: usize, dump: Option<&str>, wait: bool) -> Result<()> {
         let (Some(tex), Some(pic)) = (dec.texture(), dec.picture()) else { return Ok(()) };
-        self.open_pipe(dec, tex, pic)?;
+        let (ww, wh) = (self.size.0 as i32, self.size.1 as i32);
+        let to = fit(pic.right, pic.bottom, ww, wh);
+        let same = (to.right - to.left, to.bottom - to.top) == (pic.right, pic.bottom);
+        if self.open_fine(pic) {
+            let f = self.fine.as_ref().unwrap();
+            f.copy(&self.gpu, dec, surface, &f.now);
+            let more = f.known.then_some((&f.then.planes, &f.more.planes));
+            if same {
+                let back: ID3D11Texture2D = unsafe { self.sc.GetBuffer(0)? };
+                let v = view(&self.gpu, &back)?;
+                if (pic.right, pic.bottom) != (ww, wh) {
+                    unsafe { self.gpu.ctx.ClearRenderTargetView(&v, &[0.0, 0.0, 0.0, 1.0]) };
+                }
+                f.join.draw(&f.now.planes, more, &v, (pic.right, pic.bottom), (to.left, to.top));
+            } else {
+                f.join.draw(&f.now.planes, more, &f.whole_view, (pic.right, pic.bottom), (0, 0));
+                let whole = f.whole.clone();
+                self.scale((0, true), &whole, 0, pic)?;
+            }
+        } else {
+            self.scale((dec.generation, false), tex, surface, pic)?;
+        }
+        self.present(dump, wait)
+    }
+
+    /// Scales a picture into the window with the video processor.
+    fn scale(&mut self, source: (u32, bool), tex: &ID3D11Texture2D, surface: usize, pic: RECT) -> Result<()> {
+        self.open_pipe(source, tex, pic)?;
         let p = self.pipe.as_mut().unwrap();
         if p.inputs[surface].is_none() {
             let d = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
@@ -202,7 +317,12 @@ impl Renderer {
             };
             let r = self.vctx.VideoProcessorBlt(&p.vp, &p.out, 0, std::slice::from_ref(&st));
             ManuallyDrop::drop(&mut st.pInputSurface);
-            r.context("VideoProcessorBlt")?;
+            r.context("VideoProcessorBlt")
+        }
+    }
+
+    fn present(&mut self, dump: Option<&str>, wait: bool) -> Result<()> {
+        unsafe {
             if let Some((t, w, h)) = &self.panel {
                 let back: ID3D11Texture2D = self.sc.GetBuffer(0)?;
                 let (w, h) = ((*w).min(self.size.0), (*h).min(self.size.1));

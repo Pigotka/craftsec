@@ -3,6 +3,8 @@
 use anyhow::{bail, Context, Result};
 use windows::core::Interface;
 use windows::Win32::Foundation::HMODULE;
+#[cfg(test)]
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -84,6 +86,19 @@ impl Gpu {
             let _ = dev.cast::<IDXGIDevice>()?.SetGPUThreadPriority(7);
         }
         Ok(Gpu { dev, ctx })
+    }
+
+    /// Windows' own renderer: slow, but the same everywhere.
+    #[cfg(test)]
+    pub fn software() -> Result<Gpu> {
+        let (mut dev, mut ctx) = (None, None);
+        unsafe {
+            D3D11CreateDevice(
+                None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION,
+                Some(&mut dev), None, Some(&mut ctx),
+            )?;
+        }
+        Ok(Gpu { dev: dev.unwrap(), ctx: ctx.unwrap() })
     }
 
     pub fn nvidia() -> Result<Gpu> {
