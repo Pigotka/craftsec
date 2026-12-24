@@ -1,6 +1,6 @@
 [package]
 name = "craftsec"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Low-latency GPU remote desktop for the LAN"
 license = "MIT"
