@@ -6,7 +6,7 @@ use crate::proto::*;
 use anyhow::{anyhow, bail, Context, Result};
 use snow::{Builder, HandshakeState, StatelessTransportState};
 use std::collections::{BTreeMap, VecDeque};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -53,9 +53,34 @@ pub fn open_socket(addr: SocketAddr) -> Result<UdpSocket> {
     Ok(s.into())
 }
 
+/// Whether packets must arrive whole or may be cut up on the way. In pieces
+/// they are slower, get lost more easily, and some routers drop them.
+fn keep_whole(sock: &UdpSocket, on: bool) {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::*;
+    let v6 = sock.local_addr().is_ok_and(|a| a.is_ipv6());
+    let (level, name) = if v6 { (IPPROTO_IPV6.0, IPV6_DONTFRAG) } else { (IPPROTO_IP.0, IP_DONTFRAGMENT) };
+    unsafe { setsockopt(SOCKET(sock.as_raw_socket() as usize), level, name, Some(&(on as u32).to_ne_bytes())) };
+}
+
+/// The packet does not fit whole through the network, as far as Windows knows.
+fn too_big(r: &std::io::Result<usize>) -> bool {
+    r.as_ref().is_err_and(|e| e.raw_os_error() == Some(windows::Win32::Networking::WinSock::WSAEMSGSIZE.0))
+}
+
+/// An address at home or in a VPN, as opposed to one on the internet.
+pub fn nearby(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => a.is_private() || a.is_loopback() || a.is_link_local() || (a.octets()[0] == 100 && a.octets()[1] >> 6 == 1),
+        IpAddr::V6(a) => a.is_loopback() || a.segments()[0] >> 9 == 0xfc >> 1 || a.segments()[0] >> 6 == 0xfe80 >> 6,
+    }
+}
+
 pub struct Session {
     pub sid: u32,
     pub peer: SocketAddr,
+    /// Size of the largest packets.
+    pub size: usize,
     noise: StatelessTransportState,
     nonce: AtomicU64,
     sock: Arc<UdpSocket>,
@@ -64,12 +89,17 @@ pub struct Session {
 }
 
 impl Session {
-    fn new(sid: u32, peer: SocketAddr, noise: StatelessTransportState, sock: Arc<UdpSocket>) -> Session {
-        Session { sid, peer, noise, nonce: AtomicU64::new(0), sock, drop_permille: AtomicU32::new(0) }
+    fn new(sid: u32, peer: SocketAddr, size: usize, noise: StatelessTransportState, sock: Arc<UdpSocket>) -> Session {
+        Session { sid, peer, size, noise, nonce: AtomicU64::new(0), sock, drop_permille: AtomicU32::new(0) }
+    }
+
+    /// How much fits into one packet.
+    pub fn room(&self) -> usize {
+        self.size - OUTER - TAG
     }
 
     pub fn send(&self, plain: &[u8]) {
-        debug_assert!(plain.len() <= MAX_PLAIN);
+        debug_assert!(plain.len() <= self.room());
         let n = self.nonce.fetch_add(1, Ordering::Relaxed);
         let drop = self.drop_permille.load(Ordering::Relaxed);
         if drop > 0 {
@@ -84,7 +114,12 @@ impl Session {
         d[1..5].copy_from_slice(&self.sid.to_le_bytes());
         d[5..13].copy_from_slice(&n.to_le_bytes());
         if let Ok(len) = self.noise.write_message(n, plain, &mut d[OUTER..]) {
-            let _ = self.sock.send_to(&d[..OUTER + len], self.peer);
+            let d = &d[..OUTER + len];
+            if too_big(&self.sock.send_to(d, self.peer)) {
+                // The way there changed. Better in pieces than not at all.
+                keep_whole(&self.sock, false);
+                let _ = self.sock.send_to(d, self.peer);
+            }
         }
     }
 
@@ -138,38 +173,67 @@ pub struct Dialing {
     peer: SocketAddr,
     hs: HandshakeState,
     msg: Vec<u8>,
+    key: Key,
+    hello: Hello,
+    rings: u32,
 }
+
+/// Unanswered large hellos before trying a small one.
+const LARGE_TRIES: u32 = 4;
 
 impl Dialing {
     pub fn new(peer: SocketAddr, key: &Key, hello: Hello) -> Result<Dialing> {
         let mut r = [0u8; 4];
         getrandom::fill(&mut r).map_err(|e| anyhow!("random: {e}"))?;
         let mut hs = Builder::new(NOISE.parse()?).psk(0, key)?.build_initiator()?;
-        let mut msg = vec![0u8; 256];
+        let mut msg = vec![0u8; MAX_DGRAM];
         msg[0] = P_HELLO;
         msg[1..5].copy_from_slice(&r);
         let n = 5 + hs.write_message(&hello.encode(), &mut msg[5..])?;
         msg.truncate(n);
-        Ok(Dialing { sid: u32::from_le_bytes(r), peer, hs, msg })
+        Ok(Dialing { sid: u32::from_le_bytes(r), peer, hs, msg, key: *key, hello, rings: 0 })
     }
-    /// Sends the hello; repeat until answered.
-    pub fn ring(&self, sock: &UdpSocket) {
-        let _ = sock.send_to(&self.msg, self.peer);
+    /// Sends the hello; repeat until answered. It is as large as the packets
+    /// will be, and so is the answer, which proves that they get through.
+    pub fn ring(&mut self, sock: &UdpSocket) {
+        keep_whole(sock, self.hello.size > 0);
+        if self.rings == LARGE_TRIES {
+            self.shrink();
+        }
+        self.rings = self.rings.saturating_add(1);
+        if too_big(&sock.send_to(&self.msg, self.peer)) && self.shrink() {
+            let _ = sock.send_to(&self.msg, self.peer);
+        }
+    }
+    fn shrink(&mut self) -> bool {
+        let hello = Hello { size: MIN_DGRAM as u16, ..self.hello };
+        let smaller = self.hello.size > hello.size;
+        if smaller {
+            if let Ok(d) = Dialing::new(self.peer, &self.key, hello) {
+                *self = d;
+            }
+        }
+        smaller
     }
     pub fn is_answer(&self, d: &[u8], from: SocketAddr) -> bool {
         from == self.peer && d.first() == Some(&P_WELCOME) && u32_at(d, 1) == Some(self.sid)
     }
     pub fn finish(mut self, d: &[u8], sock: Arc<UdpSocket>) -> Result<Session> {
         let mut out = [0u8; 2048];
-        self.hs
+        let n = self
+            .hs
             .read_message(&d[5..], &mut out)
             .context("the host answered but its key does not match craftsec.key on this PC")?;
-        Ok(Session::new(self.sid, self.peer, self.hs.into_stateless_transport_mode()?, sock))
+        // An older host did not try the size out, and always sends the usual one.
+        let size = size_at(&out[..n], 2);
+        keep_whole(&sock, size.is_some());
+        let size = size.map_or(MAX_DGRAM, usize::from);
+        Ok(Session::new(self.sid, self.peer, size, self.hs.into_stateless_transport_mode()?, sock))
     }
 }
 
 pub fn connect(sock: Arc<UdpSocket>, peer: SocketAddr, key: &Key, hello: Hello) -> Result<Session> {
-    let dial = Dialing::new(peer, key, hello)?;
+    let mut dial = Dialing::new(peer, key, hello)?;
 
     sock.set_read_timeout(Some(std::time::Duration::from_millis(250)))?;
     let mut buf = [0u8; 2048];
@@ -184,7 +248,9 @@ pub fn connect(sock: Arc<UdpSocket>, peer: SocketAddr, key: &Key, hello: Hello) 
             }
         }
     }
-    bail!("no answer from {peer}: check that the host is running, its firewall allows it, and both PCs have the same craftsec.key")
+    bail!(
+        "no answer from {peer}: check that the host is running, its firewall allows it, and both PCs have the same craftsec.key. If you are not on its local network, it must be installed with --allow"
+    )
 }
 
 /// What a host says about itself without being connected to.
@@ -217,7 +283,7 @@ pub fn probe(peer: SocketAddr, key: &Key, older: bool) -> Result<Answer> {
     let any = if peer.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
     let sock = UdpSocket::bind(any)?;
     sock.set_read_timeout(Some(std::time::Duration::from_millis(100)))?;
-    let mut d = Dialing::new(peer, key, Hello { fps: 60, kbps: 1000, detail: false })?;
+    let mut d = Dialing::new(peer, key, Hello { fps: 60, kbps: 1000, detail: false, size: 0 })?;
     let mut buf = [0u8; 2048];
     let hello = d.msg.clone();
     d.msg[0] = P_PROBE;
@@ -272,12 +338,19 @@ pub fn accept(
     let mut out = [0u8; 2048];
     let n = hs.read_message(&dgram[5..], &mut out)?;
     let hello = Hello::decode(&out[..n]).context("client version mismatch")?;
-    let mut reply = vec![0u8; 256];
+    let mut say = VERSION.to_le_bytes().to_vec();
+    if hello.size > 0 {
+        say.extend(hello.size.to_le_bytes());
+        say.resize(hello.size as usize - HELLO_OVER, 0);
+    }
+    keep_whole(sock, hello.size > 0);
+    let size = if hello.size > 0 { hello.size as usize } else { MAX_DGRAM };
+    let mut reply = vec![0u8; MAX_DGRAM];
     reply[0] = P_WELCOME;
     reply[1..5].copy_from_slice(&sid.to_le_bytes());
-    let n = hs.write_message(&VERSION.to_le_bytes(), &mut reply[5..])?;
+    let n = hs.write_message(&say, &mut reply[5..])?;
     reply.truncate(5 + n);
-    Ok((Session::new(sid, peer, hs.into_stateless_transport_mode()?, sock.clone()), hello, reply))
+    Ok((Session::new(sid, peer, size, hs.into_stateless_transport_mode()?, sock.clone()), hello, reply))
 }
 
 // ---------------------------------------------------------------- host stream
@@ -303,8 +376,8 @@ pub struct StreamTx {
 
 const HISTORY: usize = 128;
 
-fn frag_count(len: usize) -> usize {
-    len.div_ceil(FRAG_PAY).max(1)
+fn frag_count(len: usize, pay: usize) -> usize {
+    len.div_ceil(pay).max(1)
 }
 
 impl StreamTx {
@@ -314,6 +387,11 @@ impl StreamTx {
             st: Mutex::new(TxState { next_id: 0, history: VecDeque::new() }),
             resent: AtomicU64::new(0),
         }
+    }
+
+    /// Contents of one fragment.
+    fn pay(&self) -> usize {
+        self.session.room() - FRAG_HDR
     }
 
     pub fn last_id(&self) -> Option<u32> {
@@ -331,18 +409,19 @@ impl StreamTx {
             }
             m
         };
-        for i in 0..frag_count(m.data.len()) {
+        for i in 0..frag_count(m.data.len(), self.pay()) {
             self.send_frag(&m, i);
         }
     }
 
     fn send_frag(&self, m: &Sent, i: usize) {
-        let part = &m.data[i * FRAG_PAY..m.data.len().min((i + 1) * FRAG_PAY)];
+        let pay = self.pay();
+        let part = &m.data[i * pay..m.data.len().min((i + 1) * pay)];
         let mut p = [0u8; MAX_PLAIN];
         p[0] = T_FRAG;
         p[1..5].copy_from_slice(&m.id.to_le_bytes());
         p[5..7].copy_from_slice(&(i as u16).to_le_bytes());
-        p[7..9].copy_from_slice(&(frag_count(m.data.len()) as u16).to_le_bytes());
+        p[7..9].copy_from_slice(&(frag_count(m.data.len(), pay) as u16).to_le_bytes());
         p[9] = m.kind;
         p[10..18].copy_from_slice(&m.ts.to_le_bytes());
         p[FRAG_HDR..FRAG_HDR + part.len()].copy_from_slice(part);
@@ -360,7 +439,7 @@ impl StreamTx {
             st.history.iter().find(|m| m.id == id).cloned()
         };
         let Some(m) = m else { return false };
-        let total = frag_count(m.data.len());
+        let total = frag_count(m.data.len(), self.pay());
         if n == 0 {
             (0..total).for_each(|i| self.send_frag(&m, i));
             self.resent.fetch_add(total as u64, Ordering::Relaxed);
@@ -400,6 +479,8 @@ struct Partial {
 
 /// Puts fragments back together and hands messages out in order.
 pub struct StreamRx {
+    /// Contents of one fragment.
+    pay: usize,
     next: u32,
     /// Messages up to here (exclusive) are known to exist.
     end: u32,
@@ -414,8 +495,9 @@ pub struct StreamRx {
 const STALL_US: u64 = 150_000;
 
 impl StreamRx {
-    pub fn new() -> Self {
+    pub fn new(session: &Session) -> Self {
         StreamRx {
+            pay: session.room() - FRAG_HDR,
             next: 0,
             end: 0,
             parts: BTreeMap::new(),
@@ -438,7 +520,7 @@ impl StreamRx {
 
     fn insert(&mut self, b: &[u8], now: u64) -> Option<()> {
         let (id, i, count) = (u32_at(b, 1)?, u16_at(b, 5)? as usize, u16_at(b, 7)? as usize);
-        let (kind, ts, pay) = (*b.get(9)?, u64_at(b, 10)?, &b[FRAG_HDR..]);
+        let (kind, ts, pay, full) = (*b.get(9)?, u64_at(b, 10)?, &b[FRAG_HDR..], self.pay);
         if id < self.next || i >= count || id > self.next.saturating_add(100_000) {
             return None;
         }
@@ -451,21 +533,21 @@ impl StreamRx {
             got: vec![false; count],
             have: 0,
             top: 0,
-            data: vec![0; count * FRAG_PAY],
+            data: vec![0; count * full],
             len: 0,
             last_rx: now,
             last_nack: 0,
         });
-        if p.count != count || p.got[i] || (i + 1 < count && pay.len() != FRAG_PAY) {
+        if p.count != count || p.got[i] || pay.len() > full || (i + 1 < count && pay.len() != full) {
             return None;
         }
         p.got[i] = true;
         p.have += 1;
         p.top = p.top.max(i);
         p.last_rx = now;
-        p.data[i * FRAG_PAY..i * FRAG_PAY + pay.len()].copy_from_slice(pay);
+        p.data[i * full..i * full + pay.len()].copy_from_slice(pay);
         if i + 1 == count {
-            p.len = i * FRAG_PAY + pay.len();
+            p.len = i * full + pay.len();
         }
         Some(())
     }
@@ -546,7 +628,7 @@ impl StreamRx {
                     }
                 }
             }
-            for c in chunks_or_empty(&missing, 600) {
+            for c in chunks_or_empty(&missing, 500) {
                 let mut v = vec![T_NACK];
                 v.extend(id.to_le_bytes());
                 v.extend((c.len() as u16).to_le_bytes());
@@ -607,19 +689,24 @@ pub mod tests {
     }
 
     pub fn pair() -> (Arc<Session>, Arc<Session>, Arc<UdpSocket>, Arc<UdpSocket>) {
+        pair_with(MAX_DGRAM)
+    }
+
+    /// Packets larger than `limit` do not get through before both agree.
+    pub fn pair_with(limit: usize) -> (Arc<Session>, Arc<Session>, Arc<UdpSocket>, Arc<UdpSocket>) {
         let a = Arc::new(open_socket("127.0.0.1:0".parse().unwrap()).unwrap());
         let b = Arc::new(open_socket("127.0.0.1:0".parse().unwrap()).unwrap());
         let (key, addr) = ([7u8; 32], b.local_addr().unwrap());
         let b2 = b.clone();
         let t = std::thread::spawn(move || {
             let mut buf = [0u8; 2048];
-            let (n, from) = b2.recv_from(&mut buf).unwrap();
+            let (n, from) = std::iter::repeat_with(|| b2.recv_from(&mut buf).unwrap()).find(|(n, _)| *n <= limit).unwrap();
             let (s, h, reply) = accept(&b2, from, &key, &buf[..n]).unwrap();
             assert_eq!(h.fps, 144);
             b2.send_to(&reply, from).unwrap();
             s
         });
-        let c = connect(a.clone(), addr, &key, Hello { fps: 144, kbps: 50_000, detail: true }).unwrap();
+        let c = connect(a.clone(), addr, &key, Hello { fps: 144, kbps: 50_000, detail: true, size: MAX_DGRAM as u16 }).unwrap();
         (Arc::new(c), Arc::new(t.join().unwrap()), a, b)
     }
 
@@ -646,9 +733,42 @@ pub mod tests {
         let mut hs = Builder::new(NOISE.parse().unwrap()).psk(0, &[1; 32]).unwrap().build_initiator().unwrap();
         let mut m = vec![P_HELLO, 0, 0, 0, 0];
         let mut o = [0u8; 256];
-        let n = hs.write_message(&Hello { fps: 60, kbps: 9000, detail: false }.encode(), &mut o).unwrap();
+        let n = hs.write_message(&Hello { fps: 60, kbps: 9000, detail: false, size: 0 }.encode(), &mut o).unwrap();
         m.extend(&o[..n]);
         assert!(accept(&a, "127.0.0.1:9".parse().unwrap(), &[2; 32], &m).is_err());
+    }
+
+    /// A host or client from before the packet size was tried out.
+    #[test]
+    fn older_versions_use_the_usual_size() {
+        let a = Arc::new(open_socket("127.0.0.1:0".parse().unwrap()).unwrap());
+        let (key, here) = ([7u8; 32], a.local_addr().unwrap());
+        let d = Dialing::new(here, &key, Hello { fps: 60, kbps: 9000, detail: true, size: 0 }).unwrap();
+        assert!(d.msg.len() < 100);
+        let (h, _, reply) = accept(&a, here, &key, &d.msg).unwrap();
+        assert!(reply.len() < 100);
+        assert_eq!((h.size, d.finish(&reply, a.clone()).unwrap().size), (MAX_DGRAM, MAX_DGRAM));
+    }
+
+    #[test]
+    fn tells_home_from_the_internet() {
+        for (ip, near) in [
+            ("192.168.1.5", true), ("10.8.0.2", true), ("100.101.1.1", true), ("127.0.0.1", true), ("fe80::1", true), ("fd00::1", true),
+            ("100.128.0.1", false), ("8.8.8.8", false), ("172.32.0.1", false), ("2001:db8::1", false),
+        ] {
+            assert_eq!(nearby(ip.parse().unwrap()), near, "{ip}");
+        }
+    }
+
+    /// Needs a network card whose packets hold the usual 1500 bytes.
+    #[test]
+    #[ignore]
+    fn windows_refuses_packets_that_do_not_fit() {
+        let s = UdpSocket::bind("0.0.0.0:0").unwrap();
+        for (whole, n, refused) in [(true, 1400, false), (true, 1600, true), (false, 1600, false)] {
+            keep_whole(&s, whole);
+            assert_eq!(too_big(&s.send_to(&vec![0; n], "192.0.2.1:9")), refused, "{whole} {n}");
+        }
     }
 
     #[test]
@@ -665,11 +785,19 @@ pub mod tests {
     /// 30% loss in both directions: every message must still arrive, in order.
     #[test]
     fn stream_survives_heavy_loss() {
-        let (c, h, a, b) = pair();
+        for limit in [MAX_DGRAM, MAX_DGRAM - 1] {
+            lossy_stream(limit);
+        }
+    }
+
+    fn lossy_stream(limit: usize) {
+        let (c, h, a, b) = pair_with(limit);
+        let size = if limit < MAX_DGRAM { MIN_DGRAM } else { MAX_DGRAM };
+        assert_eq!((c.size, h.size), (size, size));
         h.drop_permille.store(300, Ordering::Relaxed);
         c.drop_permille.store(300, Ordering::Relaxed);
         let tx = StreamTx::new(h.clone());
-        let mut rx = StreamRx::new();
+        let mut rx = StreamRx::new(&c);
         let (mut cw, mut hw) = (ReplayWindow::new(), ReplayWindow::new());
         let msgs: Vec<Vec<u8>> =
             (0..40usize).map(|i| (0..i * 700 + 1).map(|k| (k * 31 + i) as u8).collect()).collect();
@@ -683,6 +811,7 @@ pub mod tests {
             let now = 1_000_000 + step * 2_000;
             rx.note_last(tx.last_id().unwrap());
             while let Ok((n, _)) = a.recv_from(&mut buf) {
+                assert!(n <= size);
                 if let Some(l) = c.open(&buf[..n], &mut out, &mut cw) {
                     got.extend(rx.push(&out[..l], now));
                 }

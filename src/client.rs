@@ -184,13 +184,14 @@ impl Shared {
     /// Starts over with a new session after the host came back.
     fn adopt(&self, s: Session) {
         s.drop_permille.store(self.session().drop_permille.load(Relaxed), Relaxed);
+        let (rx, room) = (StreamRx::new(&s), s.room());
         let mut q = self.input.lock().unwrap();
         *self.session.write().unwrap() = Arc::new(s);
         *q = InputTx { next: 0, pending: VecDeque::new() };
-        *self.rx.lock().unwrap() = StreamRx::new();
+        *self.rx.lock().unwrap() = rx;
         self.picture.store(false, Relaxed);
         self.problem.lock().unwrap().clear();
-        self.clip.reset();
+        self.clip.reset(room);
         self.sound.reset();
         // The host may have rebooted, which resets its clock.
         self.rtt.store(1_000_000, Relaxed);
@@ -227,7 +228,7 @@ impl Shared {
         let Some((first, ..)) = q.pending.front() else { return };
         let mut p = vec![T_INPUT];
         p.extend(first.to_le_bytes());
-        for (_, e, _) in q.pending.iter().take((MAX_PLAIN - 5) / EV_LEN) {
+        for (_, e, _) in q.pending.iter().take((self.session().room() - 5) / EV_LEN) {
             p.extend(e);
         }
         self.session().send(&p);
@@ -273,9 +274,10 @@ pub fn run(o: Opts) -> Result<()> {
     session.drop_permille.store(o.drop_permille, Relaxed);
     println!("Connected to {}. Ctrl+Alt+Shift+Q disconnects.", o.peer.ip());
     let app = Arc::new(Shared {
+        rx: Mutex::new(StreamRx::new(&session)),
+        clip: clip::Link::new(o.hello.kbps, session.room()),
         session: RwLock::new(session),
         dialing: Mutex::new(None),
-        rx: Mutex::new(StreamRx::new()),
         input: Mutex::new(InputTx { next: 0, pending: VecDeque::new() }),
         input_on: !o.no_input,
         stop: AtomicBool::new(false),
@@ -297,7 +299,6 @@ pub fn run(o: Opts) -> Result<()> {
         problem: Mutex::new(String::new()),
         note: Mutex::new(String::new()),
         keys: Mutex::new(KeyOwner([false; 256])),
-        clip: clip::Link::new(o.hello.kbps),
         sound: sound::Player::new(same_pc(o.peer)),
         name: o.name.clone(),
         diag: AtomicBool::new(o.diag),
@@ -432,9 +433,9 @@ pub fn run(o: Opts) -> Result<()> {
                 let mut d = a.dialing.lock().unwrap();
                 if d.is_none() {
                     a.set_title(true);
-                    *d = Dialing::new(peer, &key, hello).ok();
+                    *d = Dialing::new(peer, &key, Hello { size: a.session().size as u16, ..hello }).ok();
                 }
-                if let Some(d) = d.as_ref() {
+                if let Some(d) = d.as_mut() {
                     d.ring(&sock);
                 }
                 drop(d);

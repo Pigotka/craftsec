@@ -49,6 +49,9 @@ OPTIONS
            --no-sound          do not play the other PC's sound
            --diag              start with the diagnostics shown
   install  --display N       which display, as listed by `craftsec displays`
+           --allow WHO       who may connect besides the local network: addresses such as 10.8.0.0/24
+                             for a VPN, \"anyone\" for a port forwarded by your router, or \"lan\" for nobody else;
+                             later installs keep it
   any      --key FILE
 
 FOR TESTING
@@ -103,6 +106,9 @@ fn status(key: &std::path::Path) {
         Stopped => "off: installed, but stopped",
         NotInstalled => "not set up: this PC cannot be controlled",
     });
+    if state != NotInstalled {
+        println!("  Open to  {}", service::open_to());
+    }
     let ok = net::load_key(&key.to_path_buf()).is_ok();
     println!("  Key      {}", if ok { "found" } else { "missing: copy craftsec.key from your other PC into this folder" });
     println!("\nWHAT TO DO");
@@ -222,8 +228,9 @@ fn run() -> Result<()> {
         }
         "install" => {
             let display = a.parse("--display")?.unwrap_or(0);
+            let allow = a.value("--allow")?;
             a.done()?;
-            service::install(&key_path, display)?;
+            service::install(&key_path, display, allow)?;
         }
         "uninstall" => {
             a.done()?;
@@ -245,6 +252,7 @@ fn run() -> Result<()> {
                 fps: a.parse("--fps")?.unwrap_or_else(refresh_rate),
                 kbps: a.parse::<u32>("--mbps")?.unwrap_or(80).clamp(1, 800) * 1000,
                 detail: !a.flag("--plain-colour"),
+                size: proto::MAX_DGRAM as u16,
             };
             let mut o = client::Opts {
                 peer: SocketAddr::from(([0, 0, 0, 0], 0)),

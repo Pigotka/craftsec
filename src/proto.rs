@@ -4,7 +4,12 @@
 pub const VERSION: u16 = 1;
 pub const DEFAULT_PORT: u16 = 47800;
 
+/// Packet sizes: the usual one, and one that fits through every VPN. The
+/// handshake tries out which of them arrives whole.
 pub const MAX_DGRAM: usize = 1400;
+pub const MIN_DGRAM: usize = 1200;
+/// What the handshake adds to its contents.
+pub const HELLO_OVER: usize = 5 + 32 + TAG;
 pub const OUTER: usize = 13;
 pub const TAG: usize = 16;
 pub const MAX_PLAIN: usize = MAX_DGRAM - OUTER - TAG;
@@ -43,7 +48,6 @@ pub const PROBLEM_MAX: usize = 500;
 
 /// Fragment header: type, message id, index, count, message kind, timestamp.
 pub const FRAG_HDR: usize = 1 + 4 + 2 + 2 + 1 + 8;
-pub const FRAG_PAY: usize = MAX_PLAIN - FRAG_HDR;
 
 /// Message kinds carried by the ordered, reliable host-to-client stream.
 pub const K_VIDEO_KEY: u8 = 1;
@@ -73,6 +77,14 @@ pub struct Hello {
     pub kbps: u32,
     /// It can put colour details to use.
     pub detail: bool,
+    /// Size of the largest packets, and of the hello itself. 0 in older
+    /// versions, which always use MAX_DGRAM.
+    pub size: u16,
+}
+
+/// A packet size sent by the other side, if there is a usable one.
+pub fn size_at(b: &[u8], o: usize) -> Option<u16> {
+    u16_at(b, o).filter(|s| (MIN_DGRAM..=MAX_DGRAM).contains(&(*s as usize)))
 }
 
 impl Hello {
@@ -81,6 +93,10 @@ impl Hello {
         v.extend(self.fps.to_le_bytes());
         v.extend(self.kbps.to_le_bytes());
         v.push(self.detail as u8);
+        if self.size > 0 {
+            v.extend(self.size.to_le_bytes());
+            v.resize(self.size as usize - HELLO_OVER, 0);
+        }
         v
     }
     pub fn decode(b: &[u8]) -> Option<Hello> {
@@ -91,6 +107,7 @@ impl Hello {
             fps: u16_at(b, 2)?.clamp(10, 500),
             kbps: u32_at(b, 4)?.clamp(1_000, 800_000),
             detail: b.get(8) == Some(&1),
+            size: size_at(b, 9).unwrap_or(0),
         })
     }
 }
@@ -166,10 +183,15 @@ mod tests {
     }
     #[test]
     fn hello_round_trip() {
-        let h = Hello { fps: 120, kbps: 80_000, detail: true };
-        // Older clients say nothing about details.
-        assert_eq!(Hello::decode(&h.encode()[..8]), Some(Hello { detail: false, ..h }));
+        let h = Hello { fps: 120, kbps: 80_000, detail: true, size: 1200 };
+        // Older clients say nothing about details, or about the packet size.
+        assert_eq!(Hello::decode(&h.encode()[..8]), Some(Hello { detail: false, size: 0, ..h }));
+        assert_eq!(Hello::decode(&h.encode()[..9]), Some(Hello { size: 0, ..h }));
         assert_eq!(Hello::decode(&h.encode()), Some(h));
+        assert_eq!(h.encode().len() + HELLO_OVER, 1200);
+        let mut odd = h.encode();
+        odd[9..11].copy_from_slice(&9u16.to_le_bytes());
+        assert_eq!(Hello::decode(&odd), Some(Hello { size: 0, ..h }));
         assert_eq!(Hello::decode(&[9, 9]), None);
     }
 }

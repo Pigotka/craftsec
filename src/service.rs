@@ -39,6 +39,55 @@ impl Drop for Sc {
     }
 }
 
+/// Who may connect, besides the local network: nothing, "anyone", or addresses.
+fn allowed(s: &str) -> Result<String> {
+    use std::net::Ipv4Addr;
+    let s = s.trim();
+    if s.is_empty() || s == "lan" {
+        return Ok(String::new());
+    }
+    if s == "anyone" {
+        return Ok(s.into());
+    }
+    let one = |a: &str| {
+        let (ip, bits) = a.split_once('/').unwrap_or((a, "32"));
+        let (ip, bits) = (ip.parse::<Ipv4Addr>().ok()?, bits.parse::<u32>().ok().filter(|b| (1..=32).contains(b))?);
+        let net = Ipv4Addr::from(u32::from(ip) & u32::MAX << (32 - bits));
+        Some(if bits == 32 { net.to_string() } else { format!("{net}/{bits}") })
+    };
+    let all: Option<Vec<String>> = s.split(',').map(|a| one(a.trim())).collect();
+    Ok(all.context("--allow wants lan, anyone, or addresses such as 10.8.0.0/24,203.0.113.7")?.join(","))
+}
+
+fn allow_file() -> Result<PathBuf> {
+    Ok(install_dir()?.join("allow.txt"))
+}
+
+/// As chosen at the last install, so that updates keep it.
+fn saved() -> Result<String> {
+    match std::fs::read_to_string(allow_file()?) {
+        Ok(s) => allowed(&s),
+        Err(_) => Ok(String::new()),
+    }
+}
+
+fn firewall_scope(allow: &str) -> String {
+    match allow {
+        "" => "remoteip=localsubnet".into(),
+        "anyone" => "remoteip=any".into(),
+        a => format!("remoteip=localsubnet,{a}"),
+    }
+}
+
+/// The same in words.
+pub fn open_to() -> String {
+    match saved().unwrap_or_default().as_str() {
+        "" => "PCs on the local network".into(),
+        "anyone" => "PCs anywhere, also on the internet".into(),
+        a => format!("PCs on the local network and {}", a.replace(',', ", ")),
+    }
+}
+
 fn manager() -> Result<Sc> {
     ensure!(is_elevated(), "this needs administrator rights: right-click Start, choose \"Windows PowerShell (Admin)\" and run it there");
     Ok(Sc(unsafe { OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS)? }))
@@ -65,7 +114,8 @@ fn remove(m: &Sc) -> Result<()> {
     Ok(())
 }
 
-pub fn install(key: &PathBuf, display: usize) -> Result<()> {
+pub fn install(key: &PathBuf, display: usize, allow: Option<String>) -> Result<()> {
+    let allow = allow.map_or_else(saved, |a| allowed(&a))?;
     let m = manager()?;
     let k = net::load_key(key)?;
     remove(&m)?;
@@ -85,10 +135,11 @@ pub fn install(key: &PathBuf, display: usize) -> Result<()> {
     tool("icacls.exe", &[
         &dst_key.to_string_lossy(), "/inheritance:r", "/grant:r", "*S-1-5-18:F", "*S-1-5-32-544:F",
     ])?;
+    std::fs::write(allow_file()?, &allow)?;
     let _ = tool("netsh.exe", &["advfirewall", "firewall", "delete", "rule", "name=craftsec"]);
     tool("netsh.exe", &[
         "advfirewall", "firewall", "add", "rule", "name=craftsec", "dir=in", "action=allow", "protocol=UDP",
-        &format!("localport={}", crate::proto::DEFAULT_PORT), "remoteip=localsubnet",
+        &format!("localport={}", crate::proto::DEFAULT_PORT), &firewall_scope(&allow),
         &format!("program={}", exe.display()),
     ])?;
     unsafe {
@@ -100,8 +151,10 @@ pub fn install(key: &PathBuf, display: usize) -> Result<()> {
         StartServiceW(s.0, None)?;
     }
     println!(
-        "Done. This PC is now shared, also at the sign-in screen and after a restart.\n\nOn your main PC run:\n    craftsec connect {}\n\n\"craftsec stop\" turns sharing off until the next restart, \"craftsec uninstall\" for good.\nProblems are logged in {}",
+        "Done. This PC is now shared, also at the sign-in screen and after a restart.\n\nOn your main PC run:\n    craftsec connect {}\n{}\nOpen to {}. \"craftsec install --allow\" changes that.\n\"craftsec stop\" turns sharing off until the next restart, \"craftsec uninstall\" for good.\nProblems are logged in {}",
         crate::host::pc_name(),
+        if allow.is_empty() { "" } else { "From elsewhere, use its VPN or public address instead of the name.\n" },
+        open_to(),
         dir.join("host.log").display()
     );
     Ok(())
@@ -161,6 +214,7 @@ pub fn uninstall() -> Result<()> {
     let m = manager()?;
     remove(&m)?;
     let _ = tool("netsh.exe", &["advfirewall", "firewall", "delete", "rule", "name=craftsec"]);
+    let _ = std::fs::remove_file(allow_file()?);
     println!("Sharing is off and the service is removed. You can delete {}", install_dir()?.display());
     Ok(())
 }
@@ -261,6 +315,29 @@ fn launch(sid: u32, display: &str) -> Result<HANDLE> {
         match r {
             Ok(p) => Ok(p),
             Err(e) => bail!("starting the host in session {sid}: {e}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn firewall_takes_only_what_was_meant() {
+        for (given, scope) in [
+            ("lan", "remoteip=localsubnet"),
+            ("", "remoteip=localsubnet"),
+            ("anyone", "remoteip=any"),
+            ("10.8.0.2/24", "remoteip=localsubnet,10.8.0.0/24"),
+            ("100.64.0.0/10, 203.0.113.7", "remoteip=localsubnet,100.64.0.0/10,203.0.113.7"),
+        ] {
+            let a = allowed(given).unwrap();
+            assert_eq!(firewall_scope(&a), scope);
+            assert_eq!(allowed(&a).unwrap(), a, "changes when saved and read again");
+        }
+        for bad in ["any", "0.0.0.0/0", "10.8.0.0/33", "10.8.0", "home.example.com", "10.0.0.1,", "1.2.3.4 action=allow"] {
+            assert!(allowed(bad).is_err(), "{bad}");
         }
     }
 }

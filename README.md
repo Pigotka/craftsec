@@ -10,7 +10,7 @@ and sound are included, and everything is encrypted. One small program works on 
 |---|---|
 | **Host**, the PC you control | 64-bit Windows 10 or newer, an NVIDIA graphics card with driver 531 or newer, and an active display |
 | **Client**, the PC you sit at | 64-bit Windows 10 or newer and a graphics card that decodes HEVC, as most do |
-| Network | both PCs on the same local network, best by cable; Wi-Fi and slower links work with less quality |
+| Network | best the same local network, by cable; Wi-Fi, a [VPN or the internet](#from-another-network) work with less quality |
 
 So far it has been tested on Windows 10 hosts only.
 
@@ -28,6 +28,29 @@ A host without a monitor needs a virtual display driver or a dummy HDMI plug. `c
 `install` copies the program to `Program Files\craftsec`, runs it as a service and opens UDP port 47800 to the local subnet.
 The host is then shared after every restart, also at the sign-in screen. To update, run `install` again with the new
 version on the host and replace `craftsec.exe` on the client.
+
+## From another network
+
+The host at first accepts only PCs on its local network. `install --allow`, as administrator on the host, lets in others.
+Later installs keep the choice, and `--allow lan` takes it back.
+
+**With a VPN**, such as WireGuard. This is the safer way, because nothing is open to the internet.
+
+1. Connect both PCs to the VPN.
+2. On the host, allow the addresses that the VPN uses, for example: `.\craftsec install --allow 10.8.0.0/24`
+3. On the client, add the host by its address in the VPN.
+
+**With a forwarded port.** The host's router needs a public IPv4 address, which some providers do not give you.
+
+1. In the router, forward UDP port 47800 to the host.
+2. On the host: `.\craftsec install --allow anyone`. If you always connect from the same public address, allow only that one.
+3. On the client, add the public address of the host's network. If the router uses another port, write it as `ADDRESS:PORT`.
+
+With `--allow anyone`, `craftsec.key` is all that keeps strangers out, so guard it well. Without the key, the host does not
+even answer, so a wrong key also shows as "Not answering".
+
+The picture can use at most the upload speed of the host's internet connection. Start with the quality **Slow network**.
+Every input and frame also takes as long as data needs between the two places.
 
 ## Your PCs
 
@@ -101,7 +124,8 @@ Useful options of `connect`:
 | `--no-clipboard`, `--no-sound` | leave these out |
 | `--diag` | start with diagnostics shown |
 
-To share another display than the first one, use `craftsec install --display N`.
+To share another display than the first one, use `craftsec install --display N`. For `--allow`, see
+[From another network](#from-another-network).
 
 ## Diagnostics
 
@@ -125,7 +149,7 @@ The chart shows the delay of the latest frames. Few or no frames per second are 
 | Problem | Try |
 |---|---|
 | Coloured text looks smeared | Use version 0.3.1 or newer on both PCs. For the sharpest text, use full screen on a monitor with the host's resolution, so that nothing is scaled. |
-| "No answer" when connecting | Run `craftsec status` on the host to see if it is shared. Both PCs need the same `craftsec.key`. |
+| "No answer" when connecting | Run `craftsec status` on the host to see if it is shared. Both PCs need the same `craftsec.key`. From outside its local network, see [From another network](#from-another-network). |
 | "No picture to send" | The host needs an active display on its NVIDIA card. Close any Remote Desktop session to it. |
 | No sound | The host needs an active sound output, even if nothing is plugged into it. |
 | Clipboard, sound or host details are missing | Use the same version on both PCs. |
@@ -138,6 +162,7 @@ Host: desktop duplication -> NVENC HEVC (no B-frames, endless GOP, one-frame rat
 Client: UDP -> D3D11 video decoder -> shader -> tearing present. Raw frames stay in video memory on both ends.
 
 - `net.rs`: Noise handshake with the shared key, AES-GCM per packet, selective retransmission of lost fragments.
+  The handshake also finds out whether packets of 1400 bytes arrive whole, or only those of 1200, as in some VPNs.
 - `client.rs`: a low-level keyboard hook takes every key while the window has focus. Input events are repeated until the
   host confirms them and replayed exactly once, in order.
 - The mouse cursor is drawn by the client from the host's cursor shape, so it moves without network delay.

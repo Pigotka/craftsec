@@ -122,6 +122,7 @@ pub fn run(o: Opts) -> Result<()> {
 
     let mut active: Option<Active> = None;
     let mut pending: Option<Pending> = None;
+    let mut refused: Option<u64> = None;
     let mut inj = Injector::new(o.dry_input);
     let (mut buf, mut plain) = ([0u8; 2048], [0u8; 2048]);
     loop {
@@ -146,11 +147,18 @@ pub fn run(o: Opts) -> Result<()> {
                         let _ = sock.send_to(&reply, from);
                         pending = Some(Pending { session, hello, request: d.to_vec(), reply });
                     }
-                    Err(e) => println!("Refused {}: {e} (does it have the same craftsec.key?)", from.ip()),
+                    // Anybody can try, so the log must not grow with every attempt.
+                    Err(e) if refused.is_none_or(|t| now_us() - t > 60_000_000) => {
+                        refused = Some(now_us());
+                        println!("Refused {}: {e} (does it have the same craftsec.key?)", from.ip());
+                    }
+                    Err(_) => {}
                 }
             }
             P_PROBE => {
-                if let Some(r) = answer_probe(&o.key, d, active.is_some(), &pc_name()) {
+                // Strangers on the internet do not learn that there is a host.
+                let stranger = |r: &Vec<u8>| r.len() == 5 && !nearby(from.ip());
+                if let Some(r) = answer_probe(&o.key, d, active.is_some(), &pc_name()).filter(|r| !stranger(r)) {
                     let _ = sock.send_to(&r, from);
                 }
             }
@@ -261,6 +269,7 @@ fn handle(a: &mut Active, p: &[u8], inj: &mut Injector) -> bool {
 fn start(o: &Opts, session: Session, hello: Hello) -> Active {
     session.drop_permille.store(o.drop_permille, Relaxed);
     println!("{} connected (up to {} fps, {} Mbit/s).", session.peer.ip(), hello.fps, hello.kbps / 1000);
+    let room = session.room();
     let sh = Arc::new(Shared {
         tx: StreamTx::new(Arc::new(session)),
         hello,
@@ -271,7 +280,7 @@ fn start(o: &Opts, session: Session, hello: Hello) -> Active {
         problem: Mutex::new(String::new()),
         born: std::time::Instant::now(),
         pictures: AtomicU64::new(0),
-        clip: clip::Link::new(hello.kbps),
+        clip: clip::Link::new(hello.kbps, room),
         want_sound: AtomicU8::new(0),
         frames: AtomicU64::new(0),
         encode_us: AtomicU64::new(0),

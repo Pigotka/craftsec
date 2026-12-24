@@ -16,7 +16,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// Largest contents we carry; an uncompressed 5120x1440 screenshot is 29 MB.
 pub const MAX: usize = 64 << 20;
 const HDR: usize = 1 + 4 + 4 + 4;
-const CHUNK: usize = MAX_PLAIN - HDR;
 /// Chunks sent but not confirmed. Also what keeps a slow network from flooding.
 const WINDOW: usize = 128;
 /// On a fast network, in kbit/s; on a slow one it gets half as much as the video.
@@ -113,6 +112,8 @@ fn hash(b: &[u8]) -> u64 {
 // ------------------------------------------------------------------- transfer
 
 struct Outgoing {
+    /// Contents of one packet.
+    chunk: usize,
     id: u32,
     data: Vec<u8>,
     /// First chunk not confirmed yet, and first never sent.
@@ -128,15 +129,15 @@ struct Outgoing {
 }
 
 impl Outgoing {
-    fn new(rate: u64) -> Self {
-        Outgoing { id: 0, data: vec![], base: 0, next: 0, count: 0, got: vec![], sent_at: vec![], last_tick: 0, rate, credit: 0 }
+    fn new(rate: u64, chunk: usize) -> Self {
+        Outgoing { chunk, id: 0, data: vec![], base: 0, next: 0, count: 0, got: vec![], sent_at: vec![], last_tick: 0, rate, credit: 0 }
     }
 
     /// Replaces whatever is still on its way: only the newest copy matters.
     fn start(&mut self, data: Vec<u8>) {
-        let n = data.len().div_ceil(CHUNK).max(1);
+        let n = data.len().div_ceil(self.chunk).max(1);
         *self = Outgoing {
-            id: self.id + 1, data, base: 0, next: 0, count: n, got: vec![false; n], sent_at: vec![0; n],
+            chunk: self.chunk, id: self.id + 1, data, base: 0, next: 0, count: n, got: vec![false; n], sent_at: vec![0; n],
             last_tick: self.last_tick, rate: self.rate, credit: self.credit,
         };
     }
@@ -146,7 +147,7 @@ impl Outgoing {
         for v in [self.id, i as u32, self.count as u32] {
             p.extend(v.to_le_bytes());
         }
-        p.extend(&self.data[(i * CHUNK).min(self.data.len())..((i + 1) * CHUNK).min(self.data.len())]);
+        p.extend(self.data.chunks(self.chunk).nth(i).unwrap_or_default());
         p
     }
 
@@ -156,11 +157,11 @@ impl Outgoing {
         if self.base == self.count {
             return;
         }
-        const COST: u64 = CHUNK as u64 * 1000;
-        self.credit = (self.credit + passed * self.rate).min(COST.max(10_000 * self.rate));
+        let cost = self.chunk as u64 * 1000;
+        self.credit = (self.credit + passed * self.rate).min(cost.max(10_000 * self.rate));
         let again = 30_000 + rtt * 2;
         for i in self.base..(self.base + WINDOW).min(self.count) {
-            if self.credit < COST {
+            if self.credit < cost {
                 break;
             }
             let fresh = i >= self.next;
@@ -170,7 +171,7 @@ impl Outgoing {
             send(&self.packet(i));
             self.sent_at[i] = now;
             self.next = self.next.max(i + 1);
-            self.credit -= COST;
+            self.credit -= cost;
         }
     }
 
@@ -196,6 +197,7 @@ impl Outgoing {
 }
 
 struct Incoming {
+    chunk: usize,
     id: u32,
     count: usize,
     next: usize,
@@ -206,22 +208,22 @@ struct Incoming {
 }
 
 impl Incoming {
-    fn new() -> Self {
-        Incoming { id: 0, count: 0, next: 0, have: 0, len: 0, got: vec![], data: vec![] }
+    fn new(chunk: usize) -> Self {
+        Incoming { chunk, id: 0, count: 0, next: 0, have: 0, len: 0, got: vec![], data: vec![] }
     }
 
     /// Returns the contents once the last missing chunk is here.
     fn push(&mut self, p: &[u8], send: &dyn Fn(&[u8])) -> Option<Vec<u8>> {
         let (id, i, count) = (u32_at(p, 1)?, u32_at(p, 5)? as usize, u32_at(p, 9)? as usize);
-        let pay = &p[HDR..];
-        if id < self.id || count == 0 || count > MAX.div_ceil(CHUNK) || i >= count {
+        let (pay, full) = (&p[HDR..], self.chunk);
+        if id < self.id || count == 0 || count > MAX.div_ceil(full) || i >= count {
             return None;
         }
         if id > self.id {
-            *self = Incoming { id, count, next: 0, have: 0, len: 0, got: vec![false; count], data: vec![0; count * CHUNK] };
+            *self = Incoming { chunk: full, id, count, next: 0, have: 0, len: 0, got: vec![false; count], data: vec![0; count * full] };
         }
         let last = i + 1 == self.count;
-        if count != self.count || (!last && pay.len() != CHUNK) {
+        if count != self.count || pay.len() > full || (!last && pay.len() != full) {
             return None;
         }
         let fresh = !self.got[i];
@@ -229,9 +231,9 @@ impl Incoming {
         if fresh {
             self.got[i] = true;
             self.have += 1;
-            self.data[i * CHUNK..i * CHUNK + pay.len()].copy_from_slice(pay);
+            self.data[i * full..i * full + pay.len()].copy_from_slice(pay);
             if last {
-                self.len = i * CHUNK + pay.len();
+                self.len = i * full + pay.len();
             }
             while self.got.get(self.next) == Some(&true) {
                 self.next += 1;
@@ -266,25 +268,25 @@ pub struct Link {
 }
 
 impl Link {
-    /// `kbps` is what the video may use.
-    pub fn new(kbps: u32) -> Link {
+    /// `kbps` is what the video may use, `room` what fits into a packet.
+    pub fn new(kbps: u32, room: usize) -> Link {
         let kbps = if kbps < SLOW_KBPS { kbps / 2 } else { RATE };
         Link {
             on: AtomicBool::new(false),
             fresh_start: AtomicBool::new(false),
-            out: Mutex::new(Outgoing::new(kbps as u64 / 8)),
-            inc: Mutex::new(Incoming::new()),
+            out: Mutex::new(Outgoing::new(kbps as u64 / 8, room - HDR)),
+            inc: Mutex::new(Incoming::new(room - HDR)),
             inbox: Mutex::new(None),
         }
     }
 
     /// The other side was replaced: forget half-done work and offer ours again.
-    pub fn reset(&self) {
+    pub fn reset(&self, room: usize) {
         self.on.store(false, Relaxed);
         let mut out = self.out.lock().unwrap();
-        *out = Outgoing::new(out.rate);
+        *out = Outgoing::new(out.rate, room - HDR);
         drop(out);
-        *self.inc.lock().unwrap() = Incoming::new();
+        *self.inc.lock().unwrap() = Incoming::new(room - HDR);
         self.fresh_start.store(true, Relaxed);
     }
 
@@ -585,7 +587,7 @@ mod tests {
         fn new(drop_permille: u32) -> Pcs {
             let (sa, sb, ka, kb) = crate::net::tests::pair();
             let p = Pcs {
-                a: Fake::default(), b: Fake::default(), links: [Arc::new(Link::new(80_000)), Arc::new(Link::new(80_000))],
+                a: Fake::default(), b: Fake::default(), links: [Arc::new(Link::new(80_000, sa.room())), Arc::new(Link::new(80_000, sb.room()))],
                 stop: Default::default(), a_may: Arc::new(AtomicBool::new(true)),
             };
             for (i, (s, k, f)) in [(sa, ka, p.a.clone()), (sb, kb, p.b.clone())].into_iter().enumerate() {
@@ -684,14 +686,14 @@ mod tests {
         eventually("after busy", || p.b.has() == c);
         // A new session offers the clipboard again.
         p.b.copy(vec![]);
-        p.links.iter().for_each(|l| l.reset());
+        p.links.iter().for_each(|l| l.reset(MAX_PLAIN - 200));
         eventually("quiet", || p.a.0.lock().unwrap().0 > 0);
     }
 
     #[test]
     fn a_slow_network_is_not_flooded() {
         for (kbps, want) in [(4_000, 2_000), (80_000, RATE)] {
-            let l = Link::new(kbps);
+            let l = Link::new(kbps, MAX_PLAIN);
             l.out.lock().unwrap().start(vec![1; 40 << 20]);
             let sent = std::cell::Cell::new(0u64);
             for ms in 0..1000u64 {
@@ -726,7 +728,7 @@ mod tests {
         let mut padded = d.clone();
         padded.extend([0; 9]);
         assert_eq!(tidy(DIB, &padded), Some(d));
-        let l = Link::new(80_000);
+        let l = Link::new(80_000, MAX_PLAIN);
         for p in [&[T_CLIP][..], &[T_CLIP; 13], &[T_CLIP; 40], &[T_CLIP_ACK], &[T_CLIP_ACK; 17], &[T_CLIP_ACK; 40]] {
             l.handle(p, &|_| {});
         }
