@@ -1,33 +1,106 @@
 # craftsec
 
-Low-latency GPU remote desktop for a home LAN. One Rust program, used as both host and client.
+Control another Windows PC on your home network as if you sat in front of it. The picture is captured, compressed and
+decoded on the graphics cards, so it stays fast and smooth even at high resolutions and frame rates. Keyboard, mouse, clipboard
+and sound are included, and everything is encrypted. One small program works on both ends.
+
+## What you need
+
+| | |
+|---|---|
+| **Host**, the PC you control | 64-bit Windows 10 or newer, an NVIDIA graphics card with driver 531 or newer, and an active display |
+| **Client**, the PC you sit at | 64-bit Windows 10 or newer and a graphics card that decodes HEVC, as most do |
+| Network | both PCs on the same local network, best by cable |
+
+So far it has been tested on Windows 10 hosts only.
+
+A host without a monitor needs a virtual display driver or a dummy HDMI plug. `craftsec displays` lists what can be captured.
 
 ## Set up
 
-Unpack the zip from [Releases](https://github.com/Pigotka/craftsec/releases), or build the program yourself (see Develop).
-Run `craftsec keygen` in that folder once, then copy `craftsec.exe` and `craftsec.key` to every PC. Everyone with the key can
-control your PCs, so keep it private. The program is not signed, so Windows may warn before it first runs.
+1. Unpack the zip from [Releases](https://github.com/Pigotka/craftsec/releases) and open a terminal in that folder.
+   The program is not signed, so Windows may warn before it first runs.
+2. Run `.\craftsec keygen`, once for all your PCs. It creates `craftsec.key`.
+3. Copy `craftsec.exe` and `craftsec.key` to every PC. **Everyone with the key can control your PCs, so keep it private.**
+4. On the host, in a terminal opened as administrator: `.\craftsec install`
+5. On the client: `.\craftsec connect PC-NAME`, with the host's name or IP address.
 
-1. On each PC you want to control, as administrator: `craftsec install`. It shares the PC as a service, also at the
-   sign-in screen and after a restart. It copies itself to `Program Files\craftsec` and opens UDP 47800 to the local
-   subnet. Run it again to update. `craftsec stop` and `craftsec start` pause and resume it.
-2. On your main PC: `craftsec connect PC-NAME`.
+`install` copies the program to `Program Files\craftsec`, runs it as a service and opens UDP port 47800 to the local subnet.
+The host is then shared after every restart, also at the sign-in screen. To update, run `install` again with the new
+version on the host and replace `craftsec.exe` on the client.
 
-Run `craftsec` alone to see what a PC is set up for. `craftsec host` shares a PC only while its window is open; it is meant
-for testing. Inside Remote Desktop it works only while that window is open and not minimised.
+## While connected
 
-A host needs an NVIDIA GPU (driver 531+) and an active display. A PC without a monitor needs a virtual
-display driver or a dummy plug; `craftsec displays` shows what can be captured. A client needs any GPU that decodes HEVC.
+Hold **Ctrl+Alt+Shift** and press:
 
-Ctrl+Alt+Shift plus: **Q** disconnect, **F** full screen/window, **I** immersive keys on/off, **M** relative mouse for games,
-**D** diagnostics: frame rate, delay and where it comes from, lost data, input and sound, with a summary in plain words.
-The client takes your keyboard and mouse only while it shows a current picture. If the host has none, it says why and
-gives them back.
-The clipboard is shared both ways: text, rich text and pictures up to 64 MB, but no files. What you copy on the client goes to
-the host once you turn to its window. `connect --no-clipboard` turns it off.
-You hear the host's sound; set its volume in the Windows volume mixer, or use `connect --no-sound`. The host needs an active
-sound output, even if nothing is plugged into it.
-Ctrl+Alt+Del cannot be forwarded; use Ctrl+Shift+Esc for Task Manager. `craftsec help` lists all options.
+| Key | |
+|---|---|
+| **Q** | disconnect |
+| **F** | full screen or window |
+| **D** | show or hide diagnostics |
+| **I** | send Win, Alt+Tab and similar keys to the host, or keep them here |
+| **M** | mouse mode for games, which need movement instead of a position |
+
+- **Keyboard and mouse** go to the host only while you see its current picture. If the picture stops, you get them back and
+  the window says why.
+- **Clipboard** works both ways for text, formatted text and pictures up to 64 MB, not for files. What you copy on the client
+  is sent when you turn to the host's window. What is copied on the host while you are connected is sent at once.
+- **Sound** of the host plays on the client. Set its volume in the Windows volume mixer.
+- **Ctrl+Alt+Del** cannot be sent. Use Ctrl+Shift+Esc for Task Manager.
+
+## Commands
+
+| Command | |
+|---|---|
+| `craftsec` | show what this PC is set up for |
+| `craftsec connect PC-NAME` | control that PC |
+| `craftsec install` | share this PC, or update it \* |
+| `craftsec stop`, `craftsec start` | pause and resume sharing \* |
+| `craftsec uninstall` | stop sharing for good \* |
+| `craftsec displays` | list graphics cards and displays |
+| `craftsec help` | list all options |
+
+\* as administrator
+
+Useful options of `connect`:
+
+| Option | |
+|---|---|
+| `--windowed 1600x900` | open in a window instead of full screen |
+| `--fps 60` | limit the frame rate; the default is that of your monitor |
+| `--mbps 40` | limit the data rate of the picture; the default is 80 |
+| `--no-clipboard`, `--no-sound` | leave these out |
+| `--diag` | start with diagnostics shown |
+
+To share another display than the first one, use `craftsec install --display N`.
+
+## Diagnostics
+
+**Ctrl+Alt+Shift+D** shows, once a second, how well the connection runs. Green is good, yellow is worth a look, red is a
+problem, and **Summary** names the most likely cause.
+
+| Line | Meaning | If it is yellow or red |
+|---|---|---|
+| Delay | time from capture on the host to your screen | see which of the next three stands out |
+| Host | compressing and sending a frame, processor load | lower `--fps`, or close what loads the host |
+| Network | time to the host and back | use a cable instead of Wi-Fi |
+| This PC | decoding and drawing a frame, processor load | close what loads this PC |
+| Data | data rate, and how much got lost | use a cable, or lower `--mbps` |
+| Input | time until the host confirms a key or mouse event | usually the network |
+| Sound | sound kept waiting to bridge gaps, and dropouts | usually the network |
+
+The chart shows the delay of the latest frames. Few or no frames per second are normal while nothing moves on the screen.
+
+## If something does not work
+
+| Problem | Try |
+|---|---|
+| "No answer" when connecting | Run `craftsec` on the host to see if it is shared. Both PCs need the same `craftsec.key`. |
+| "No picture to send" | The host needs an active display on its NVIDIA card. Close any Remote Desktop session to it. |
+| No sound | The host needs an active sound output, even if nothing is plugged into it. |
+| Clipboard, sound or host details are missing | Use the same version on both PCs. |
+
+The host writes a log to `host.log` in `Program Files\craftsec`.
 
 ## How it works
 
