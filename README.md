@@ -1,2 +1,51 @@
 # craftsec
-parsec like RDP in rust
+
+Low-latency GPU remote desktop for a home LAN. One Rust program, used as both host and client.
+
+## Set up
+
+`dist` holds the program: `craftsec.exe` and `craftsec.key`. Copy that folder to your main PC. Everyone with the key can
+control your PCs. (No key yet? `craftsec keygen`, once.)
+
+1. On each PC you want to control, as administrator: `craftsec install`. It shares the PC as a service, also at the
+   sign-in screen and after a restart. It copies itself to `Program Files\craftsec` and opens UDP 47800 to the local
+   subnet. Run it again to update. `craftsec stop` and `craftsec start` pause and resume it.
+2. On your main PC: `craftsec connect PC-NAME`.
+
+Run `craftsec` alone to see what a PC is set up for. `craftsec host` shares a PC only while its window is open; it is meant
+for testing. Inside Remote Desktop it works only while that window is open and not minimised.
+
+A host needs an NVIDIA GPU (driver 531+) and an active display. A PC without a monitor needs a virtual
+display driver or a dummy plug; `craftsec displays` shows what can be captured. A client needs any GPU that decodes HEVC.
+
+Ctrl+Alt+Shift plus: **Q** disconnect, **F** full screen/window, **I** immersive keys on/off, **M** relative mouse for games.
+The client takes your keyboard and mouse only while it shows a current picture. If the host has none, it says why and
+gives them back.
+The clipboard is shared both ways: text, rich text and pictures up to 64 MB, but no files. What you copy on the client goes to
+the host once you turn to its window. `connect --no-clipboard` turns it off.
+Ctrl+Alt+Del cannot be forwarded; use Ctrl+Shift+Esc for Task Manager. `craftsec help` lists all options.
+
+## How it works
+
+Host: desktop duplication -> NVENC HEVC (no B-frames, endless GOP, one-frame rate buffer) -> encrypted UDP.
+Client: UDP -> D3D11 video decoder -> video processor -> tearing present. Raw frames stay in video memory on both ends.
+
+- `net.rs`: Noise handshake with the shared key, AES-GCM per packet, selective retransmission of lost fragments.
+- `client.rs`: a low-level keyboard hook takes every key while the window has focus. Input events are repeated until the
+  host confirms them and replayed exactly once, in order.
+- The mouse cursor is drawn by the client from the host's cursor shape, so it moves without network delay.
+- `capture.rs`: capture has its own D3D device, because `AcquireNextFrame` holds the device lock while it waits.
+- `clip.rs`: clipboard transfer in acknowledged chunks beside the video, limited to about 200 Mbit/s.
+- `service.rs`: keeps a SYSTEM host in the session that owns the screen; the client reconnects when that changes.
+
+Not there yet: sound, copying files, AMD/Intel hosts, HDR, 4:4:4 colour, several monitors at once.
+
+## Develop
+
+`. .\dev.ps1` puts the toolchain in `D:\Dev` on PATH. Then `cargo test`, `cargo build --release`.
+`cargo test -- --ignored` checks system keys and needs an unlocked desktop.
+
+Benchmark without a second PC:
+
+    craftsec host --bind 127.0.0.1:47811 --test 5120x1440@120 --dry-input --stats
+    craftsec connect 127.0.0.1:47811 --no-input --windowed 1600x450 --fps 120 --seconds 10 --stats

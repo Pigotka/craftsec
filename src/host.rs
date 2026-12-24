@@ -1,0 +1,437 @@
+//! Host: answers clients, streams the screen, replays input.
+
+use crate::capture::*;
+use crate::clip;
+use crate::encoder::*;
+use crate::gfx::*;
+use crate::input::*;
+use crate::net::*;
+use crate::proto::*;
+use anyhow::{Context, Result};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
+
+#[derive(Clone)]
+pub struct Opts {
+    pub bind: SocketAddr,
+    pub key: Key,
+    pub display: usize,
+    /// Synthetic source: width, height, fps.
+    pub test: Option<(u32, u32, u32)>,
+    pub dry_input: bool,
+    pub drop_permille: u32,
+    pub stats: bool,
+    /// Test aid: capture fails from this second on, for four seconds.
+    pub fault: Option<u64>,
+}
+
+const TIMEOUT_US: u64 = 3_000_000;
+/// Extra passes over a still image so that text gets sharp after motion.
+const REFINE: u32 = 10;
+
+struct Shared {
+    tx: StreamTx,
+    hello: Hello,
+    stop: AtomicBool,
+    want_key: AtomicBool,
+    want_cursor: AtomicBool,
+    rect: Mutex<RECT>,
+    /// Why there is no picture right now; empty when all is well.
+    problem: Mutex<String>,
+    born: std::time::Instant,
+    /// New images of the screen, not counting repeats of a still one.
+    pictures: AtomicU64,
+    clip: clip::Link,
+}
+
+struct Active {
+    sh: Arc<Shared>,
+    win: ReplayWindow,
+    next_input: u32,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Active {
+    fn stop(self, inj: &mut Injector) {
+        self.sh.stop.store(true, Relaxed);
+        inj.release_all();
+        for t in self.threads {
+            let _ = t.join();
+        }
+        let ((ok, refused), n) = (inj.take_counts(), self.sh.pictures.load(Relaxed));
+        println!(
+            "{} disconnected. Pictures sent: {n}. Input events: {ok} delivered, {refused} refused.",
+            self.sh.tx.session.peer.ip()
+        );
+    }
+}
+
+struct Pending {
+    session: Session,
+    hello: Hello,
+    request: Vec<u8>,
+    reply: Vec<u8>,
+}
+
+pub fn run(o: Opts) -> Result<()> {
+    let sock = Arc::new(open_socket(o.bind)?);
+    println!("Sharing this PC. On your main PC run:\n    craftsec connect {}", pc_name());
+    if !o.dry_input && !is_elevated() {
+        println!("Note: started without administrator rights, so programs running as administrator will ignore your input.");
+    }
+    boost_thread();
+    // Lets the loop below notice silent clients while recv blocks.
+    let last_rx = Arc::new(AtomicU64::new(0));
+    spawn_watchdog(sock.local_addr()?, last_rx.clone());
+
+    let mut active: Option<Active> = None;
+    let mut pending: Option<Pending> = None;
+    let mut inj = Injector::new(o.dry_input);
+    let (mut buf, mut plain) = ([0u8; 2048], [0u8; 2048]);
+    loop {
+        // Windows reports ICMP errors of earlier sends here; ignore them.
+        let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+        let d = &buf[..n];
+        if active.is_some() && now_us().saturating_sub(last_rx.load(Relaxed)) > TIMEOUT_US {
+            active.take().unwrap().stop(&mut inj);
+        }
+        let Some(sid) = u32_at(d, 1) else { continue };
+        match d[0] {
+            P_HELLO => {
+                if let Some(p) = pending.as_ref().filter(|p| p.request == d) {
+                    let _ = sock.send_to(&p.reply, from);
+                    continue;
+                }
+                if active.as_ref().is_some_and(|a| a.sh.tx.session.sid == sid) {
+                    continue;
+                }
+                match accept(&sock, from, &o.key, d) {
+                    Ok((session, hello, reply)) => {
+                        let _ = sock.send_to(&reply, from);
+                        pending = Some(Pending { session, hello, request: d.to_vec(), reply });
+                    }
+                    Err(e) => println!("Refused {}: {e} (does it have the same craftsec.key?)", from.ip()),
+                }
+            }
+            P_DATA => {
+                // A handshake only counts once its owner proves it has the keys,
+                // so a replayed hello cannot throw out the current client.
+                if pending.as_ref().is_some_and(|p| p.session.sid == sid && p.session.peer == from) {
+                    let mut win = ReplayWindow::new();
+                    let p = pending.as_ref().unwrap();
+                    let Some(len) = p.session.open(d, &mut plain, &mut win) else { continue };
+                    if let Some(a) = active.take() {
+                        a.stop(&mut inj);
+                    }
+                    let p = pending.take().unwrap();
+                    last_rx.store(now_us(), Relaxed);
+                    let mut a = start(&o, p.session, p.hello);
+                    a.win = win;
+                    active = Some(a);
+                    if handle(active.as_mut().unwrap(), &plain[..len], &mut inj) {
+                        active.take().unwrap().stop(&mut inj);
+                    }
+                    continue;
+                }
+                let Some(a) = active.as_mut() else { continue };
+                let s = &a.sh.tx.session;
+                if s.sid != sid || s.peer != from {
+                    continue;
+                }
+                if let Some(len) = s.clone().open(d, &mut plain, &mut a.win) {
+                    last_rx.store(now_us(), Relaxed);
+                    if handle(a, &plain[..len], &mut inj) {
+                        active.take().unwrap().stop(&mut inj);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Pokes the receive loop once a second so timeouts fire without traffic.
+fn spawn_watchdog(addr: SocketAddr, last_rx: Arc<AtomicU64>) {
+    std::thread::spawn(move || {
+        let ip = if addr.ip().is_unspecified() { "127.0.0.1".parse().unwrap() } else { addr.ip() };
+        let Ok(s) = std::net::UdpSocket::bind((ip, 0)) else { return };
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if now_us().saturating_sub(last_rx.load(Relaxed)) > TIMEOUT_US {
+                let _ = s.send_to(&[0; 5], (ip, addr.port()));
+            }
+        }
+    });
+}
+
+/// Processes one decrypted packet. Returns true when the client says goodbye.
+fn handle(a: &mut Active, p: &[u8], inj: &mut Injector) -> bool {
+    let sh = &a.sh;
+    match p.first() {
+        Some(&T_PING) => {
+            let mut r = vec![T_PONG];
+            r.extend(p.get(1..9).unwrap_or(&[0; 8]));
+            r.extend(now_us().to_le_bytes());
+            r.extend(sh.tx.last_id().map_or(0, |i| i + 1).to_le_bytes());
+            r.extend(sh.problem.lock().unwrap().bytes().take(PROBLEM_MAX));
+            sh.tx.session.send(&r);
+            if p.get(9) == Some(&1) {
+                sh.clip.on.store(true, Relaxed);
+                sh.tx.session.send(&[T_CLIP_ON]);
+            }
+        }
+        Some(&T_NACK) => {
+            if !sh.tx.retransmit(p) {
+                sh.want_key.store(true, Relaxed);
+            }
+        }
+        Some(&T_RESYNC) => sh.want_key.store(true, Relaxed),
+        Some(&T_INPUT) => {
+            let Some(first) = u32_at(p, 1) else { return false };
+            inj.rect = *sh.rect.lock().unwrap();
+            for (i, e) in p[5..].chunks_exact(EV_LEN).enumerate() {
+                // Packets repeat unacknowledged events; replay each one once.
+                if first.wrapping_add(i as u32) == a.next_input {
+                    a.next_input = a.next_input.wrapping_add(1);
+                    if let Some(e) = Ev::decode(e) {
+                        inj.apply(e);
+                    }
+                }
+            }
+            let mut r = vec![T_INPUT_ACK];
+            r.extend(a.next_input.to_le_bytes());
+            sh.tx.session.send(&r);
+        }
+        Some(&(T_CLIP | T_CLIP_ACK)) => sh.clip.handle(p, &|r| sh.tx.session.send(r)),
+        Some(&T_BYE) => return true,
+        _ => {}
+    }
+    false
+}
+
+fn start(o: &Opts, session: Session, hello: Hello) -> Active {
+    session.drop_permille.store(o.drop_permille, Relaxed);
+    println!("{} connected (up to {} fps, {} Mbit/s).", session.peer.ip(), hello.fps, hello.kbps / 1000);
+    let sh = Arc::new(Shared {
+        tx: StreamTx::new(Arc::new(session)),
+        hello,
+        stop: AtomicBool::new(false),
+        want_key: AtomicBool::new(false),
+        want_cursor: AtomicBool::new(false),
+        rect: Mutex::new(RECT::default()),
+        problem: Mutex::new(String::new()),
+        born: std::time::Instant::now(),
+        pictures: AtomicU64::new(0),
+        clip: clip::Link::new(),
+    });
+    let (s1, s2, o1) = (sh.clone(), sh.clone(), o.clone());
+    let video = std::thread::spawn(move || {
+        boost_thread();
+        let mut said = String::new();
+        while !s1.stop.load(Relaxed) {
+            if let Err(e) = stream(&o1, &s1) {
+                let e = format!("{e:#}");
+                *s1.problem.lock().unwrap() = e.clone();
+                if e != said {
+                    println!("No picture to send. {e}");
+                    said = e;
+                }
+                // Mode switches and the lock screen take a moment to settle.
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    });
+    // Not joined later: a hung program may keep the clipboard waiting. What was
+    // copied here before the client came stays here.
+    let s3 = sh.clone();
+    std::thread::spawn(move || clip::run(&s3.clip, true, || s3.stop.load(Relaxed), || true));
+    let cursor = std::thread::spawn(move || {
+        let mut w = CursorWatch::default();
+        while !s2.stop.load(Relaxed) {
+            if let Some(m) = w.poll(s2.want_cursor.swap(false, Relaxed)) {
+                s2.tx.send(K_CURSOR, now_us(), m);
+            }
+            s2.clip.tick(now_us(), 0, &|p| s2.tx.session.send(p));
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    });
+    Active { sh, win: ReplayWindow::new(), next_input: 0, threads: vec![video, cursor] }
+}
+
+struct Job {
+    out: usize,
+    input: usize,
+    mapped: Mapped,
+    key: bool,
+    ts: u64,
+    submitted: u64,
+}
+
+fn stream(o: &Opts, sh: &Arc<Shared>) -> Result<()> {
+    let faulty = |o: &Opts| o.fault.is_some_and(|s| (s..s + 4).contains(&(sh.born.elapsed().as_secs())));
+    anyhow::ensure!(!faulty(o), "simulated capture failure");
+    // The lock screen is a different desktop; follow the user there if we may.
+    attach_input_desktop();
+    let mut src: Box<dyn Source> = match o.test {
+        Some((w, h, fps)) => Box::new(TestPattern::new(w, h, fps)?),
+        None => Box::new(Desktop::open(o.display)?),
+    };
+    let (w, h) = src.size();
+    *sh.rect.lock().unwrap() = src.rect();
+    let fps = sh.hello.fps as u32;
+    let enc = Encoder::new(src.gpu(), w, h, fps, sh.hello.kbps)?;
+    println!("Capturing the screen at {w}x{h}.");
+
+    let (free_tx, free_rx) = channel();
+    (0..OUTPUTS).for_each(|i| free_tx.send(i).unwrap());
+    let (job_tx, job_rx) = channel::<Job>();
+    let busy: [AtomicBool; INPUTS] = Default::default();
+    let failed = AtomicBool::new(false);
+
+    std::thread::scope(|sc| {
+        let out = sc.spawn(|| {
+            boost_thread();
+            let r = collect(o, sh, &enc, &busy, job_rx, free_tx);
+            failed.store(true, Relaxed);
+            r
+        });
+        // `job_tx` moves in, so the collector ends when capture does.
+        let r = capture_loop(o, sh, src.as_mut(), &enc, &busy, &failed, job_tx, free_rx, fps, &|| faulty(o));
+        out.join().unwrap().and(r)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_loop(
+    o: &Opts, sh: &Shared, src: &mut dyn Source, enc: &Encoder, busy: &[AtomicBool; INPUTS], failed: &AtomicBool,
+    jobs: Sender<Job>, free: Receiver<usize>, fps: u32, faulty: &dyn Fn() -> bool,
+) -> Result<()> {
+    let step = 1_000_000 / fps as u64;
+    let (mut cur, mut last) = (0usize, None::<usize>);
+    let (mut fresh, mut ts, mut refine) = (false, 0u64, 0u32);
+    let (mut sent_at, mut key_at) = (0u64, 0u64);
+    let mut key = true;
+    let (opened, mut nudged, mut drawn) = (now_us(), 0u64, false);
+    // Lasts as long as this thread: keep the screen on while somebody watches.
+    unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+    while !sh.stop.load(Relaxed) && !failed.load(Relaxed) && !faulty() {
+        if sh.want_key.swap(false, Relaxed) && now_us() - key_at > 200_000 {
+            key = true;
+        }
+        // Slightly early is fine: the display already paces us.
+        let due = sent_at + if fresh { step * 3 / 4 } else { step * 3 / 2 };
+        let idle = !(fresh || refine > 0 || (key && last.is_some()));
+        let wait = if idle { 20 } else { (due.saturating_sub(now_us()) / 1000).min(20) as u32 };
+        match src.grab(wait, &enc.inputs[cur])? {
+            Grab::New(t) => {
+                (fresh, ts) = (true, t);
+                sh.pictures.fetch_add(1, Relaxed);
+                if !drawn {
+                    drawn = true;
+                    sh.problem.lock().unwrap().clear();
+                }
+            }
+            Grab::Nothing => {}
+            Grab::Lost => return Ok(()),
+        }
+        let now = now_us();
+        if let (false, Some(why)) = (drawn, src.why_silent()) {
+            if now - nudged > 500_000 {
+                nudged = now;
+                if !o.dry_input {
+                    wake_screen();
+                }
+            }
+            let mut p = sh.problem.lock().unwrap();
+            if now - opened > 3_000_000 && *p != why {
+                println!("No picture to send. {why}");
+                *p = why.into();
+            }
+        }
+        let input = if fresh && now >= sent_at + step * 3 / 4 {
+            cur
+        } else if !fresh && (key || refine > 0) && now >= sent_at + step * 3 / 2 {
+            let Some(l) = last.filter(|l| !busy[*l].load(Acquire)) else { continue };
+            ts = now;
+            l
+        } else {
+            continue;
+        };
+        let Ok(out) = free.recv() else { break };
+        busy[input].store(true, Release);
+        let submitted = now_us();
+        let mapped = enc.submit(input, out, key, ts)?;
+        if jobs.send(Job { out, input, mapped, key, ts, submitted }).is_err() {
+            break;
+        }
+        if key {
+            key_at = submitted;
+            key = false;
+            refine = REFINE;
+        }
+        sent_at = submitted;
+        if fresh {
+            fresh = false;
+            refine = REFINE;
+            last = Some(input);
+            // One more input than outputs, plus `last`: there is always a free one.
+            cur = (0..INPUTS).find(|i| Some(*i) != last && !busy[*i].load(Acquire)).unwrap_or(cur);
+        } else {
+            refine = refine.saturating_sub(1);
+        }
+    }
+    Ok(())
+}
+
+fn collect(
+    o: &Opts, sh: &Shared, enc: &Encoder, busy: &[AtomicBool; INPUTS], jobs: Receiver<Job>, free: Sender<usize>,
+) -> Result<()> {
+    let (mut n, mut bytes, mut t_enc, mut t_send, mut since) = (0u64, 0u64, 0u64, 0u64, now_us());
+    for j in jobs {
+        let data = enc.finish(j.out, j.mapped).context("encoding")?;
+        let done = now_us();
+        busy[j.input].store(false, Release);
+        let _ = free.send(j.out);
+        bytes += data.len() as u64;
+        sh.tx.send(if j.key { K_VIDEO_KEY } else { K_VIDEO }, j.ts, data);
+        if j.key {
+            // The client discards everything before a key frame.
+            sh.want_cursor.store(true, Relaxed);
+        }
+        let now = now_us();
+        n += 1;
+        t_enc += done - j.submitted;
+        t_send += now - done;
+        if now - since > 1_000_000 {
+            if o.stats {
+                println!(
+                    "host: {:5.1} fps  {:6.1} Mbit/s  encode {:.2} ms  send {:.2} ms  resent {}",
+                    n as f64 * 1e6 / (now - since) as f64,
+                    bytes as f64 * 8.0 / (now - since) as f64,
+                    t_enc as f64 / n as f64 / 1000.0,
+                    t_send as f64 / n as f64 / 1000.0,
+                    sh.tx.resent.load(Relaxed),
+                );
+            }
+            (n, bytes, t_enc, t_send, since) = (0, 0, 0, 0, now);
+        }
+    }
+    Ok(())
+}
+
+pub fn pc_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or("PC-NAME".into())
+}
+
+pub fn boost_thread() {
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
