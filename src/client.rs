@@ -9,10 +9,11 @@ use crate::net::*;
 use crate::proto::*;
 use crate::render::*;
 use crate::sound;
+use crate::throttle::{Seen, Throttle};
 use anyhow::{anyhow, Context, Result};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -47,6 +48,8 @@ pub struct Opts {
 }
 
 const LOST_US: u64 = 1_500_000;
+/// Pictures this old are not worth waiting for.
+const TOO_LATE_US: u64 = 400_000;
 const GIVE_UP_US: u64 = 120_000_000;
 
 const WM_CURSOR: u32 = WM_APP + 1;
@@ -115,6 +118,14 @@ struct Shared {
     packets: AtomicU64,
     packets_sent: AtomicU64,
     wire_bytes: AtomicU64,
+    video_bytes: AtomicU64,
+    /// Usual round trip right now, unlike `rtt`, which is the best one; the
+    /// shortest since the network was last judged; and when the last one ended.
+    trip: AtomicU64,
+    shortest: AtomicU64,
+    pong_at: AtomicU64,
+    /// What the network can take, in kbit/s.
+    kbps: AtomicU32,
 }
 
 /// Remembers which key presses went to the host, so that each release goes
@@ -286,7 +297,7 @@ pub fn run(o: Opts) -> Result<()> {
         problem: Mutex::new(String::new()),
         note: Mutex::new(String::new()),
         keys: Mutex::new(KeyOwner([false; 256])),
-        clip: clip::Link::new(),
+        clip: clip::Link::new(o.hello.kbps),
         sound: sound::Player::new(same_pc(o.peer)),
         name: o.name.clone(),
         diag: AtomicBool::new(o.diag),
@@ -296,6 +307,11 @@ pub fn run(o: Opts) -> Result<()> {
         packets: AtomicU64::new(0),
         packets_sent: AtomicU64::new(0),
         wire_bytes: AtomicU64::new(0),
+        video_bytes: AtomicU64::new(0),
+        trip: AtomicU64::new(1000),
+        shortest: AtomicU64::new(u64::MAX),
+        pong_at: AtomicU64::new(now_us()),
+        kbps: AtomicU32::new(o.hello.kbps),
     });
     APP.set(app.clone()).ok().context("client already running")?;
 
@@ -318,6 +334,7 @@ pub fn run(o: Opts) -> Result<()> {
     }
 
     let sound = !o.no_sound;
+    let want_sound = if !sound { 0 } else if o.hello.kbps < SLOW_KBPS { 2 } else { 1u8 };
     if sound {
         let a = app.clone();
         std::thread::spawn(move || a.sound.play(|| a.stop.load(Relaxed)));
@@ -328,7 +345,7 @@ pub fn run(o: Opts) -> Result<()> {
     std::thread::spawn(move || {
         boost_thread();
         let (mut buf, mut plain, mut win) = ([0u8; 2048], [0u8; 2048], ReplayWindow::new());
-        let mut session = a.session();
+        let (mut session, mut skipped_at) = (a.session(), 0u64);
         while !a.stop.load(Relaxed) {
             let Ok((n, from)) = sk.recv_from(&mut buf) else { continue };
             let mut dial = a.dialing.lock().unwrap();
@@ -356,7 +373,17 @@ pub fn run(o: Opts) -> Result<()> {
             match p.first() {
                 Some(&T_STATS) => *a.host.lock().unwrap() = HostTotals::decode(p),
                 Some(&T_FRAG) => {
+                    a.video_bytes.fetch_add(n as u64, Relaxed);
                     let got = a.rx.lock().unwrap().push(p, now);
+                    // Far behind, on a network that was suddenly too slow: skip
+                    // what is under way and start from a fresh picture.
+                    let made = got.last().map_or(now as i64, |m| m.ts as i64 - a.offset.load(Relaxed));
+                    let limit = TOO_LATE_US + 3 * a.rtt.load(Relaxed);
+                    if now as i64 - made > limit as i64 && now - skipped_at > 1_000_000 {
+                        skipped_at = now;
+                        a.rx.lock().unwrap().restart();
+                        continue;
+                    }
                     for m in got {
                         if tx.send((m, now)).is_err() {
                             return;
@@ -385,8 +412,9 @@ pub fn run(o: Opts) -> Result<()> {
     let (peer, key, hello) = (o.peer, o.key, o.hello);
     let ticker = std::thread::spawn(move || {
         let (mut n, begun, mut seen) = (0u64, now_us(), false);
+        let mut judge = Judge::new(hello.kbps);
         while !a.stop.load(Relaxed) {
-            let (now, rtt) = (now_us(), a.rtt.load(Relaxed));
+            let (now, trip) = (now_us(), a.trip.load(Relaxed));
             a.update_live(now);
             seen |= a.picture.load(Relaxed);
             if !seen && now - begun > FIRST_PICTURE_US {
@@ -411,20 +439,25 @@ pub fn run(o: Opts) -> Result<()> {
                 }
                 drop(d);
                 std::thread::sleep(Duration::from_millis(200));
+                judge = Judge::new(hello.kbps);
                 continue;
             }
+            judge.look(&a, now);
             // Frequent pings also reveal a lost final frame quickly.
             if n % 10 == 0 {
                 let mut p = vec![T_PING];
                 p.extend(now.to_le_bytes());
-                p.extend([share as u8, sound as u8, (n % 100 == 0) as u8]);
+                p.extend([share as u8, want_sound, (n % 100 == 0) as u8]);
+                p.extend(a.kbps.load(Relaxed).to_le_bytes());
+                p.extend((trip as u32).to_le_bytes());
                 a.session().send(&p);
             }
-            let ctl = a.rx.lock().unwrap().tick(now, rtt);
+            let ctl = a.rx.lock().unwrap().tick(now, trip);
             let s = a.session();
             ctl.iter().for_each(|p| s.send(p));
-            a.clip.tick(now, rtt, &|p| s.send(p));
-            if n % 3 == 0 {
+            a.clip.tick(now, trip, &|p| s.send(p));
+            // Repeating faster than answers can come only fills a slow network.
+            if n % (trip / 8000).max(3) == 0 {
                 a.transmit(&a.input.lock().unwrap());
             }
             n += 1;
@@ -464,6 +497,45 @@ pub fn run(o: Opts) -> Result<()> {
     e.map_or(Ok(()), |e| Err(anyhow!(e)))
 }
 
+/// Looks at the network every 100 ms and decides on the data rate.
+struct Judge {
+    throttle: Throttle,
+    at: u64,
+    bytes: u64,
+    packets: (u64, u64),
+}
+
+impl Judge {
+    fn new(kbps: u32) -> Judge {
+        Judge { throttle: Throttle::new(kbps), at: 0, bytes: 0, packets: (0, 0) }
+    }
+
+    fn look(&mut self, a: &Shared, now: u64) {
+        let us = now - self.at;
+        if us < 100_000 {
+            return;
+        }
+        let (bytes, packets) = (a.video_bytes.load(Relaxed), (a.packets.load(Relaxed), a.packets_sent.load(Relaxed)));
+        let rtt = a.shortest.swap(u64::MAX, Relaxed);
+        let waited = now.saturating_sub(a.pong_at.load(Relaxed));
+        let old = std::mem::replace(self, Judge { throttle: Throttle::new(1), at: now, bytes, packets });
+        self.throttle = old.throttle;
+        // The first look only takes the readings; so does one after a restart.
+        if old.at == 0 || packets.1 < old.packets.1 {
+            return;
+        }
+        let got = packets.0.saturating_sub(old.packets.0);
+        let s = Seen {
+            us,
+            rtt: if rtt == u64::MAX { waited } else { rtt },
+            packets: got,
+            lost: (packets.1 - old.packets.1).saturating_sub(got),
+            bytes: bytes - old.bytes,
+        };
+        a.kbps.store(self.throttle.update(now, &s), Relaxed);
+    }
+}
+
 /// Whether that address is one of ours.
 fn same_pc(peer: SocketAddr) -> bool {
     let any = if peer.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
@@ -475,6 +547,10 @@ fn on_pong(a: &Shared, p: &[u8], now: u64) {
     let (Some(t0), Some(host), Some(end)) = (u64_at(p, 1), u64_at(p, 9), u32_at(p, 17)) else { return };
     let rtt = now.saturating_sub(t0);
     a.pings.lock().unwrap().push(rtt as f64 / 1000.0);
+    let usual = a.trip.load(Relaxed);
+    a.trip.store((usual * 3 + rtt) / 4, Relaxed);
+    a.shortest.fetch_min(rtt, Relaxed);
+    a.pong_at.store(now, Relaxed);
     let best = a.rtt.load(Relaxed);
     // Trust the clock comparison only from the quickest exchanges.
     if rtt <= best + best / 4 {
@@ -530,6 +606,7 @@ impl Meter {
             let old = std::mem::replace(&mut self.dropouts, all);
             (ms, all, if all < old { all } else { all - old })
         });
+        s.now_mbps = a.kbps.load(Relaxed) as f64 / 1000.0;
         s.video = unpack(a.video.load(Relaxed));
         s.window = unpack(a.window.load(Relaxed));
     }
@@ -581,9 +658,10 @@ fn render_loop(
             lines = s.lines();
             if stats {
                 println!(
-                    "client: {:5.1} fps  {:6.1} Mbit/s  rtt {:.2} ms  capture-to-arrival {} ms  capture-to-present {} ms (median/p99)  longest gap {:.1} ms  {}",
+                    "client: {:5.1} fps  {:6.1} of {:.0} Mbit/s  rtt {:.2} ms  capture-to-arrival {} ms  capture-to-present {} ms (median/p99)  longest gap {:.1} ms  {}",
                     shown as f64 * 1e6 / (now - since) as f64,
                     bytes as f64 * 8.0 / (now - since) as f64,
+                    s.now_mbps,
                     a.rtt.load(Relaxed) as f64 / 1000.0,
                     show_pair(arrive.take()),
                     show_pair(s.delay),
@@ -686,6 +764,7 @@ fn create_window(o: &Opts, a: &Shared) -> Result<HWND> {
             lpfnWndProc: Some(wndproc),
             hInstance: inst.into(),
             lpszClassName: w!("craftsec"),
+            hIcon: crate::launcher::app_icon(),
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
             ..Default::default()
         };

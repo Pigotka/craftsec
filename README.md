@@ -10,7 +10,7 @@ and sound are included, and everything is encrypted. One small program works on 
 |---|---|
 | **Host**, the PC you control | 64-bit Windows 10 or newer, an NVIDIA graphics card with driver 531 or newer, and an active display |
 | **Client**, the PC you sit at | 64-bit Windows 10 or newer and a graphics card that decodes HEVC, as most do |
-| Network | both PCs on the same local network, best by cable |
+| Network | both PCs on the same local network, best by cable; Wi-Fi and slower links work with less quality |
 
 So far it has been tested on Windows 10 hosts only.
 
@@ -18,16 +18,43 @@ A host without a monitor needs a virtual display driver or a dummy HDMI plug. `c
 
 ## Set up
 
-1. Unpack the zip from [Releases](https://github.com/Pigotka/craftsec/releases) and open a terminal in that folder.
+1. Unpack the zip from [Releases](https://github.com/Pigotka/craftsec/releases) and start `craftsec.exe`.
    The program is not signed, so Windows may warn before it first runs.
-2. Run `.\craftsec keygen`, once for all your PCs. It creates `craftsec.key`.
+2. Press **Create a key**, once for all your PCs. It creates `craftsec.key` next to the program.
 3. Copy `craftsec.exe` and `craftsec.key` to every PC. **Everyone with the key can control your PCs, so keep it private.**
-4. On the host, in a terminal opened as administrator: `.\craftsec install`
-5. On the client: `.\craftsec connect PC-NAME`, with the host's name or IP address.
+4. On the host, in a terminal opened as administrator in that folder: `.\craftsec install`
+5. On the client, start `craftsec.exe`, type the host's name or IP address, press **Add** and then **Connect**.
 
 `install` copies the program to `Program Files\craftsec`, runs it as a service and opens UDP port 47800 to the local subnet.
 The host is then shared after every restart, also at the sign-in screen. To update, run `install` again with the new
 version on the host and replace `craftsec.exe` on the client.
+
+## Your PCs
+
+`craftsec.exe` opens a window with the PCs you control. It asks each one every few seconds how it is:
+
+| State | |
+|---|---|
+| Ready | you can connect |
+| In use by another PC | you can connect too, but that disconnects the other one |
+| Has a different key | copy the same `craftsec.key` to both PCs and run `install` on the host again |
+| Not answering | the PC is off, asleep or not shared |
+| Name not found | no PC with this name is on the network; try its IP address |
+
+Each PC remembers how you want to connect to it. **Quality** sets the two limits below it, and you can also mix your own:
+
+| Quality | Frame rate limit | Data limit |
+|---|---|---|
+| Best picture, for a fast cable | that of your monitor | 150 Mbit/s |
+| Standard, for a cable | that of your monitor | 80 Mbit/s |
+| Wi-Fi | 60 | 30 Mbit/s |
+| Slow network | 30 | 10 Mbit/s, sound compressed |
+| Very slow network | 20 | 4 Mbit/s, sound compressed |
+
+Sound needs about 3 Mbit/s more, compressed about 1. If the network cannot take the chosen amount, the picture gets coarser
+by itself instead of late, and better again when there is room. Choosing the right quality still makes the start smoother.
+
+The list is kept in `%APPDATA%\craftsec\pcs.txt`. You can close the window while you are connected.
 
 ## While connected
 
@@ -52,8 +79,10 @@ Hold **Ctrl+Alt+Shift** and press:
 
 | Command | |
 |---|---|
-| `craftsec` | show what this PC is set up for |
-| `craftsec connect PC-NAME` | control that PC |
+| `craftsec` | open the window with your PCs |
+| `craftsec connect PC-NAME` | control that PC, without the window |
+| `craftsec status` | show what this PC is set up for |
+| `craftsec keygen` | create a key |
 | `craftsec install` | share this PC, or update it \* |
 | `craftsec stop`, `craftsec start` | pause and resume sharing \* |
 | `craftsec uninstall` | stop sharing for good \* |
@@ -82,10 +111,10 @@ problem, and **Summary** names the most likely cause.
 | Line | Meaning | If it is yellow or red |
 |---|---|---|
 | Delay | time from capture on the host to your screen | see which of the next three stands out |
-| Host | compressing and sending a frame, processor load | lower `--fps`, or close what loads the host |
+| Host | compressing and sending a frame, processor load | lower the frame rate limit, or close what loads the host |
 | Network | time to the host and back | use a cable instead of Wi-Fi |
 | This PC | decoding and drawing a frame, processor load | close what loads this PC |
-| Data | data rate, and how much got lost | use a cable, or lower `--mbps` |
+| Data | data rate, and how much got lost; "held at" means the network takes no more | use a cable, or choose a lower quality |
 | Input | time until the host confirms a key or mouse event | usually the network |
 | Sound | sound kept waiting to bridge gaps, and dropouts | usually the network |
 
@@ -95,7 +124,7 @@ The chart shows the delay of the latest frames. Few or no frames per second are 
 
 | Problem | Try |
 |---|---|
-| "No answer" when connecting | Run `craftsec` on the host to see if it is shared. Both PCs need the same `craftsec.key`. |
+| "No answer" when connecting | Run `craftsec status` on the host to see if it is shared. Both PCs need the same `craftsec.key`. |
 | "No picture to send" | The host needs an active display on its NVIDIA card. Close any Remote Desktop session to it. |
 | No sound | The host needs an active sound output, even if nothing is plugged into it. |
 | Clipboard, sound or host details are missing | Use the same version on both PCs. |
@@ -112,7 +141,11 @@ Client: UDP -> D3D11 video decoder -> video processor -> tearing present. Raw fr
   host confirms them and replayed exactly once, in order.
 - The mouse cursor is drawn by the client from the host's cursor shape, so it moves without network delay.
 - `capture.rs`: capture has its own D3D device, because `AcquireNextFrame` holds the device lock while it waits.
-- `clip.rs`: clipboard transfer in acknowledged chunks beside the video, limited to about 200 Mbit/s.
+- `clip.rs`: clipboard transfer in acknowledged chunks beside the video, limited to about 200 Mbit/s, or to half the data
+  limit on slow networks.
+- `throttle.rs`: the client watches losses and how long packets queue, and tells the host how much data to send.
+- `launcher.rs`: the window with your PCs. Its question "could I connect?" does not disturb a running session, and each
+  connection it starts is a process of its own.
 - `diag.rs`: the diagnostics panel. It is drawn into the picture, because a window on top would cost a frame of delay.
 - `sound.rs`: uncompressed sound, every packet sent twice. The client keeps about 20 ms waiting, more if packets arrive
   unevenly, and plays minimally faster or slower to match the host's clock.
@@ -124,7 +157,7 @@ Not there yet: microphone, copying files, AMD/Intel hosts, HDR, 4:4:4 colour, se
 
 Needs [Rust](https://rustup.rs) with the `x86_64-pc-windows-gnu` toolchain, and GCC from [MinGW-w64](https://winlibs.com) on
 PATH. `.\build.ps1` builds the program into `dist`; `cargo test` runs the tests. If your tools are not on PATH, set it in a
-file `dev.local.ps1`, which `build.ps1` runs first and git ignores.
+file `dev.local.ps1`, which `build.ps1` runs first and git ignores. `build.rs` adds the icon with `windres`, a part of MinGW-w64.
 
 To release: raise `version` in `Cargo.toml`, push, and press **Run workflow** under Actions > Build and release. GitHub then
 tests, builds and publishes the zip. Pushing the tag `vX.Y.Z` does the same.

@@ -1,13 +1,14 @@
 //! Sound of the host, played on the client.
 //!
 //! Uncompressed 48 kHz stereo in packets of 5 ms, each sent twice, so a lost
-//! packet is not heard. It needs about 3 Mbit/s and no time for a codec.
+//! packet is not heard. It needs about 3 Mbit/s and no time for a codec. For
+//! slow networks each sample shrinks to 4 bits (IMA ADPCM), about 1 Mbit/s.
 
 use crate::gfx::now_us;
 use crate::proto::*;
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::atomic::{AtomicU8, Ordering::*};
 use std::sync::Mutex;
 use std::time::Duration;
 use windows::core::{w, Owned};
@@ -27,6 +28,64 @@ const TARGET_MAX: f32 = RATE as f32 * 0.100;
 /// With this much more waiting than wanted, skip ahead instead of catching up.
 const EXCESS: f32 = RATE as f32 * 0.060;
 
+const LAST: u8 = 1;
+const SMALL: u8 = 2;
+/// For each ear the decoder's state, then 4 bits per sample.
+const SMALL_BYTES: usize = 6 + CHUNK;
+
+// --------------------------------------------------------------- compression
+
+#[rustfmt::skip]
+const STEPS: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130,
+    143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282,
+    1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+];
+
+/// Predicts the next sample; only the rounded difference is sent.
+#[derive(Clone, Copy, Default)]
+struct Adpcm {
+    last: i32,
+    step: i32,
+}
+
+impl Adpcm {
+    fn next(&mut self, code: u8) -> i16 {
+        let s = STEPS[self.step as usize];
+        let c = code as i32;
+        let d = s / 8 + (c >> 2 & 1) * s + (c >> 1 & 1) * s / 2 + (c & 1) * s / 4;
+        self.last = (self.last + if c & 8 != 0 { -d } else { d }).clamp(-32768, 32767);
+        self.step = (self.step + [-1, -1, -1, -1, 2, 4, 6, 8][code as usize & 7]).clamp(0, 88);
+        self.last as i16
+    }
+
+    fn encode(&mut self, v: i16) -> u8 {
+        let d = v as i32 - self.last;
+        let s = STEPS[self.step as usize];
+        let code = (d.abs() * 4 / s).min(7) as u8 | if d < 0 { 8 } else { 0 };
+        self.next(code);
+        code
+    }
+}
+
+fn shrink(pcm: &[u8], st: &mut [Adpcm; 2]) -> Vec<u8> {
+    let mut v = vec![];
+    for s in st.iter() {
+        v.extend((s.last as i16).to_le_bytes());
+        v.push(s.step as u8);
+    }
+    for f in pcm.chunks_exact(4) {
+        v.push(st[0].encode(i16::from_le_bytes([f[0], f[1]])) | st[1].encode(i16::from_le_bytes([f[2], f[3]])) << 4);
+    }
+    v
+}
+
+fn grow(b: &[u8]) -> Vec<Frame> {
+    let mut st = [0, 3].map(|i| Adpcm { last: i16::from_le_bytes([b[i], b[i + 1]]) as i32, step: b[i + 2].min(88) as i32 });
+    b[6..].iter().map(|c| [st[0].next(c & 15) as f32, st[1].next(c >> 4) as f32]).collect()
+}
+
 // ----------------------------------------------------------------------- host
 
 /// Cuts sound into numbered packets.
@@ -36,6 +95,7 @@ struct Packer {
     part: Vec<u8>,
     old: VecDeque<Vec<u8>>,
     running: bool,
+    small: Option<[Adpcm; 2]>,
 }
 
 impl Packer {
@@ -63,8 +123,12 @@ impl Packer {
     fn emit(&mut self, last: bool, send: &dyn Fn(&[u8])) {
         let mut p = vec![T_SOUND];
         p.extend(self.seq.to_le_bytes());
-        p.push(last as u8);
-        p.append(&mut self.part);
+        p.push(if last { LAST } else { 0 } | if self.small.is_some() { SMALL } else { 0 });
+        match &mut self.small {
+            Some(st) => p.extend(shrink(&self.part, st)),
+            None => p.extend(&self.part),
+        }
+        self.part.clear();
         self.seq += 1;
         send(&p);
         self.old.push_back(p);
@@ -75,13 +139,16 @@ impl Packer {
     }
 }
 
-/// Sends what this PC plays, until `stop`.
-pub fn capture(on: &AtomicBool, stop: impl Fn() -> bool, send: impl Fn(&[u8])) {
+/// Sends what this PC plays, until `stop`. `want` is 0 for nothing, 1 for full
+/// quality, 2 for compressed.
+pub fn capture(want: &AtomicU8, stop: impl Fn() -> bool, send: impl Fn(&[u8])) {
     let _com = Com::new();
     let mut said = String::new();
     let mut pk = Packer::default();
     while !stop() {
-        if on.load(Relaxed) {
+        let w = want.load(Relaxed);
+        if w != 0 {
+            pk.small = (w == 2).then(Default::default);
             if let Err(e) = capture_device(&mut pk, &stop, &send) {
                 let e = format!("{e:#}");
                 let mut p = vec![T_NO_SOUND];
@@ -178,8 +245,9 @@ impl Queue {
     }
 
     fn push(&mut self, p: &[u8]) -> Option<()> {
-        let (seq, last) = (u32_at(p, 1)?, *p.get(5)? != 0);
-        if p.len() != HDR + CHUNK_BYTES || seq < self.next {
+        let (seq, flags) = (u32_at(p, 1)?, *p.get(5)?);
+        let (last, small) = (flags & LAST != 0, flags & SMALL != 0);
+        if p.len() != HDR + if small { SMALL_BYTES } else { CHUNK_BYTES } || seq < self.next {
             return None;
         }
         // Far ahead: we missed a lot, so do not play the hole.
@@ -187,7 +255,8 @@ impl Queue {
             (self.next, self.gap) = (seq, true);
         }
         let s = |b: &[u8]| i16::from_le_bytes([b[0], b[1]]) as f32;
-        self.chunks.insert(seq, (last, p[HDR..].chunks_exact(4).map(|f| [s(f), s(&f[2..])]).collect()));
+        let f = if small { grow(&p[HDR..]) } else { p[HDR..].chunks_exact(4).map(|f| [s(f), s(&f[2..])]).collect() };
+        self.chunks.insert(seq, (last, f));
         // Nobody is playing, for example because there are no speakers.
         while self.chunks.len() > 200 {
             self.chunks.pop_first();
@@ -482,6 +551,7 @@ fn pause(ms: u64, stop: &dyn Fn() -> bool) {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::sync::atomic::AtomicBool;
 
     const AMP: f32 = 8000.0;
     fn sine(i: f32) -> i16 {
@@ -559,6 +629,32 @@ mod tests {
         // The tone comes out as it went in.
         let loud = s.heard[RATE..].iter().map(|v| (*v as f32).powi(2)).sum::<f32>() / (s.heard.len() - RATE) as f32;
         assert!((loud.sqrt() / (AMP / 2f32.sqrt()) - 1.0).abs() < 0.02);
+    }
+
+    #[test]
+    fn compressed_sound_is_small_and_close() {
+        let mut s = Sim::new();
+        s.pk.small = Some(Default::default());
+        let bytes = RefCell::new(0);
+        s.run(3000, 1.0, true, |_, r| (r % 20 != 0).then_some(0));
+        s.pk.push(&[0; CHUNK_BYTES], &|p| *bytes.borrow_mut() = p.len());
+        assert_eq!(bytes.into_inner(), HDR + SMALL_BYTES);
+        assert_eq!(s.q.starved, 0);
+        let loud = s.heard[RATE..].iter().map(|v| (*v as f32).powi(2)).sum::<f32>() / (s.heard.len() - RATE) as f32;
+        assert!((loud.sqrt() / (AMP / 2f32.sqrt()) - 1.0).abs() < 0.03);
+        // Noise of the codec alone, on two different tones: at least 25 dB below.
+        let pcm: Vec<i16> = (0..RATE).flat_map(|i| [sine(i as f32), sine(i as f32 * 3.0) / 2]).collect();
+        let raw: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut st = [Adpcm::default(); 2];
+        let out: Vec<f32> = raw.chunks(CHUNK_BYTES).flat_map(|c| grow(&shrink(c, &mut st))).flatten().collect();
+        for ear in 0..2 {
+            let it = pcm.iter().zip(&out).skip(2000 + ear).step_by(2);
+            let (sig, err) = it.fold((0.0, 0.0), |a, (x, y)| (a.0 + (*x as f64).powi(2), a.1 + (*x as f64 - *y as f64).powi(2)));
+            let db = 10.0 * (sig / err).log10();
+            assert!(db > 25.0, "ear {ear}: {db:.1} dB");
+        }
+        // Any bytes at all decode without a panic.
+        assert_eq!(grow(&[255; SMALL_BYTES]).len(), CHUNK);
     }
 
     #[test]
@@ -648,7 +744,7 @@ mod tests {
     fn real_device_round_trip() {
         const QUIET: f32 = 12.0;
         let tone = |i: usize| ((i as f32 * 1000.0 * std::f32::consts::TAU / RATE as f32).sin() * QUIET) as i16;
-        let (stop, on) = (AtomicBool::new(false), AtomicBool::new(true));
+        let (stop, on) = (AtomicBool::new(false), AtomicU8::new(1));
         let got = Mutex::new((Queue::new(), vec![], None));
         let out = Player::new(false);
         std::thread::scope(|sc| {

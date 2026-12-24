@@ -19,8 +19,8 @@ const HDR: usize = 1 + 4 + 4 + 4;
 const CHUNK: usize = MAX_PLAIN - HDR;
 /// Chunks sent but not confirmed. Also what keeps a slow network from flooding.
 const WINDOW: usize = 128;
-/// 25 bytes per microsecond is 200 Mbit/s.
-const BYTES_PER_US: u64 = 25;
+/// On a fast network, in kbit/s; on a slow one it gets half as much as the video.
+const RATE: u32 = 200_000;
 
 // ------------------------------------------------------------------- contents
 
@@ -122,11 +122,14 @@ struct Outgoing {
     got: Vec<bool>,
     sent_at: Vec<u64>,
     last_tick: u64,
+    /// Bytes per millisecond, and thousandths of a byte we may send now.
+    rate: u64,
+    credit: u64,
 }
 
 impl Outgoing {
-    fn new() -> Self {
-        Outgoing { id: 0, data: vec![], base: 0, next: 0, count: 0, got: vec![], sent_at: vec![], last_tick: 0 }
+    fn new(rate: u64) -> Self {
+        Outgoing { id: 0, data: vec![], base: 0, next: 0, count: 0, got: vec![], sent_at: vec![], last_tick: 0, rate, credit: 0 }
     }
 
     /// Replaces whatever is still on its way: only the newest copy matters.
@@ -134,7 +137,7 @@ impl Outgoing {
         let n = data.len().div_ceil(CHUNK).max(1);
         *self = Outgoing {
             id: self.id + 1, data, base: 0, next: 0, count: n, got: vec![false; n], sent_at: vec![0; n],
-            last_tick: self.last_tick,
+            last_tick: self.last_tick, rate: self.rate, credit: self.credit,
         };
     }
 
@@ -153,10 +156,11 @@ impl Outgoing {
         if self.base == self.count {
             return;
         }
-        let mut budget = (passed * BYTES_PER_US / CHUNK as u64).max(1);
+        const COST: u64 = CHUNK as u64 * 1000;
+        self.credit = (self.credit + passed * self.rate).min(COST.max(10_000 * self.rate));
         let again = 30_000 + rtt * 2;
         for i in self.base..(self.base + WINDOW).min(self.count) {
-            if budget == 0 {
+            if self.credit < COST {
                 break;
             }
             let fresh = i >= self.next;
@@ -166,7 +170,7 @@ impl Outgoing {
             send(&self.packet(i));
             self.sent_at[i] = now;
             self.next = self.next.max(i + 1);
-            budget -= 1;
+            self.credit -= COST;
         }
     }
 
@@ -262,11 +266,13 @@ pub struct Link {
 }
 
 impl Link {
-    pub fn new() -> Link {
+    /// `kbps` is what the video may use.
+    pub fn new(kbps: u32) -> Link {
+        let kbps = if kbps < SLOW_KBPS { kbps / 2 } else { RATE };
         Link {
             on: AtomicBool::new(false),
             fresh_start: AtomicBool::new(false),
-            out: Mutex::new(Outgoing::new()),
+            out: Mutex::new(Outgoing::new(kbps as u64 / 8)),
             inc: Mutex::new(Incoming::new()),
             inbox: Mutex::new(None),
         }
@@ -275,7 +281,9 @@ impl Link {
     /// The other side was replaced: forget half-done work and offer ours again.
     pub fn reset(&self) {
         self.on.store(false, Relaxed);
-        *self.out.lock().unwrap() = Outgoing::new();
+        let mut out = self.out.lock().unwrap();
+        *out = Outgoing::new(out.rate);
+        drop(out);
         *self.inc.lock().unwrap() = Incoming::new();
         self.fresh_start.store(true, Relaxed);
     }
@@ -577,7 +585,7 @@ mod tests {
         fn new(drop_permille: u32) -> Pcs {
             let (sa, sb, ka, kb) = crate::net::tests::pair();
             let p = Pcs {
-                a: Fake::default(), b: Fake::default(), links: [Arc::new(Link::new()), Arc::new(Link::new())],
+                a: Fake::default(), b: Fake::default(), links: [Arc::new(Link::new(80_000)), Arc::new(Link::new(80_000))],
                 stop: Default::default(), a_may: Arc::new(AtomicBool::new(true)),
             };
             for (i, (s, k, f)) in [(sa, ka, p.a.clone()), (sb, kb, p.b.clone())].into_iter().enumerate() {
@@ -681,6 +689,30 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_network_is_not_flooded() {
+        for (kbps, want) in [(4_000, 2_000), (80_000, RATE)] {
+            let l = Link::new(kbps);
+            l.out.lock().unwrap().start(vec![1; 40 << 20]);
+            let sent = std::cell::Cell::new(0u64);
+            for ms in 0..1000u64 {
+                l.tick(1_000_000 + ms * 1000, 0, &|p| {
+                    sent.set(sent.get() + p.len() as u64);
+                    // Everything arrives at once.
+                    let mut a = vec![T_CLIP_ACK];
+                    a.extend(&p[1..5]);
+                    a.extend((u32_at(p, 5).unwrap() + 1).to_le_bytes());
+                    a.extend([0; 8]);
+                    ACKS.with(|q| q.borrow_mut().push(a));
+                });
+                ACKS.with(|q| q.borrow_mut().drain(..).for_each(|a| l.handle(&a, &|_| {})));
+            }
+            let got = sent.get() as f64 * 8.0 / 1000.0;
+            assert!((got / want as f64 - 1.0).abs() < 0.1, "{got} kbit/s instead of {want}");
+        }
+        thread_local!(static ACKS: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(vec![]) });
+    }
+
+    #[test]
     fn malformed_contents_are_refused() {
         assert_eq!(decode(&[TEXT, 200, 0, 0, 0, 1]), None);
         assert_eq!(decode(&[TEXT, 255, 255, 255, 255]), None);
@@ -694,7 +726,7 @@ mod tests {
         let mut padded = d.clone();
         padded.extend([0; 9]);
         assert_eq!(tidy(DIB, &padded), Some(d));
-        let l = Link::new();
+        let l = Link::new(80_000);
         for p in [&[T_CLIP][..], &[T_CLIP; 13], &[T_CLIP; 40], &[T_CLIP_ACK], &[T_CLIP_ACK; 17], &[T_CLIP_ACK; 40]] {
             l.handle(p, &|_| {});
         }

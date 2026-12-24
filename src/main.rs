@@ -8,23 +8,26 @@ mod gfx;
 mod hevc;
 mod host;
 mod input;
+mod launcher;
 mod net;
 mod nv;
 mod proto;
 mod render;
 mod service;
 mod sound;
+mod throttle;
 
 use anyhow::{anyhow, bail, Context, Result};
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 const HELP: &str = "\
 craftsec - see and control another PC on your network
 
 EVERYDAY
-  craftsec                        what this PC is set up for, and what to do next
+  craftsec                        open the window with your PCs
   craftsec connect PC-NAME        control that PC from here
+  craftsec status                 what this PC is set up for, and what to do next
 
 ON EACH PC YOU WANT TO CONTROL (as administrator)
   craftsec install                share this PC from now on; run it again to update
@@ -40,6 +43,7 @@ ONCE, FOR ALL PCS
 
 OPTIONS
   connect  --windowed [WxH]  --fps N  --mbps N (default 80)  --vsync  --stats
+           below 25 Mbit/s, sound is compressed and the clipboard is sent more slowly
            --no-clipboard      do not share copied text and pictures
            --no-sound          do not play the other PC's sound
            --diag              start with the diagnostics shown
@@ -49,6 +53,7 @@ OPTIONS
 FOR TESTING
   craftsec host [--display N] [--bind ADDR:PORT] [--stats]   share only while this window is open
   host --test WxH@FPS --dry-input --drop N --fault SECOND; connect --no-input --background --drop N --seconds N --dump FILE.bmp
+  gui [--list FILE] [--background]
 ";
 
 struct Args(Vec<String>);
@@ -100,7 +105,7 @@ fn status(key: &std::path::Path) {
     let ok = net::load_key(&key.to_path_buf()).is_ok();
     println!("  Key      {}", if ok { "found" } else { "missing: copy craftsec.key from your other PC into this folder" });
     println!("\nWHAT TO DO");
-    println!("  Control another PC from here:   craftsec connect PC-NAME");
+    println!("  Control another PC from here:   craftsec     (opens a window with your PCs)");
     match state {
         Running => println!("  Control this PC from another:   run there: craftsec connect {name}"),
         Stopped => println!("  Share this PC again:            craftsec start     (as administrator)"),
@@ -119,7 +124,7 @@ fn main() {
     if let Err(e) = &r {
         eprintln!("Error: {e:#}");
     }
-    if own_console() && (r.is_err() || std::env::args().len() == 1) {
+    if own_console() && r.is_err() {
         println!("\nPress Enter to close.");
         let _ = std::io::stdin().read_line(&mut String::new());
     }
@@ -138,12 +143,21 @@ fn run() -> Result<()> {
         timeBeginPeriod(1);
     }
     let mut a = Args(std::env::args().skip(1).collect());
-    let cmd = if a.0.is_empty() { "status".into() } else { a.0.remove(0) };
+    if a.0.is_empty() {
+        return launcher::detach();
+    }
+    let cmd = a.0.remove(0);
     let key_path = match a.value("--key")? {
         Some(p) => PathBuf::from(p),
         None => net::default_key_path()?,
     };
     match cmd.as_str() {
+        "gui" => {
+            let file = a.value("--list")?.map_or_else(launcher::default_file, |f| Ok(PathBuf::from(f)))?;
+            let quiet = a.flag("--background");
+            a.done()?;
+            launcher::run(key_path, file, quiet)?;
+        }
         "status" => {
             a.done()?;
             status(&key_path);
@@ -252,12 +266,7 @@ fn run() -> Result<()> {
             let host = a.0.remove(0);
             a.done()?;
             o.name = host.clone();
-            let host = if host.contains(':') { host } else { format!("{host}:{}", proto::DEFAULT_PORT) };
-            o.peer = host
-                .to_socket_addrs()
-                .with_context(|| format!("looking up {host}"))?
-                .min_by_key(|x| x.is_ipv6())
-                .context("host not found")?;
+            o.peer = net::resolve(&host)?;
             client::run(o)?;
         }
         _ => bail!("there is no command \"{cmd}\"; `craftsec help` lists them"),

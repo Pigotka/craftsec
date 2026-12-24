@@ -187,6 +187,79 @@ pub fn connect(sock: Arc<UdpSocket>, peer: SocketAddr, key: &Key, hello: Hello) 
     bail!("no answer from {peer}: check that the host is running, its firewall allows it, and both PCs have the same craftsec.key")
 }
 
+/// What a host says about itself without being connected to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Answer {
+    Ready { name: String, busy: bool },
+    WrongKey,
+    /// Answers only real connections: a version from before probes.
+    Older,
+    Silence,
+}
+
+fn exchange(sock: &UdpSocket, peer: SocketAddr, msg: &[u8], kind: u8, buf: &mut [u8]) -> Option<usize> {
+    for _ in 0..3 {
+        let _ = sock.send_to(msg, peer);
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        while std::time::Instant::now() < until {
+            let Ok((n, from)) = sock.recv_from(buf) else { continue };
+            if from == peer && buf[0] == kind && buf[1..5] == msg[1..5] {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// Asks a host whether it is there. `older` also looks for old versions, which
+/// can only be done by starting to connect; do it rarely.
+pub fn probe(peer: SocketAddr, key: &Key, older: bool) -> Result<Answer> {
+    let any = if peer.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    let sock = UdpSocket::bind(any)?;
+    sock.set_read_timeout(Some(std::time::Duration::from_millis(100)))?;
+    let mut d = Dialing::new(peer, key, Hello { fps: 60, kbps: 1000 })?;
+    let mut buf = [0u8; 2048];
+    let hello = d.msg.clone();
+    d.msg[0] = P_PROBE;
+    if let Some(n) = exchange(&sock, peer, &d.msg, P_STATUS, &mut buf) {
+        let mut out = [0u8; 2048];
+        return Ok(match d.hs.read_message(&buf[5..n], &mut out) {
+            Ok(n) if n > 0 => {
+                Answer::Ready { name: String::from_utf8_lossy(&out[1..n]).into_owned(), busy: out[0] == 2 }
+            }
+            _ => Answer::WrongKey,
+        });
+    }
+    Ok(if older && exchange(&sock, peer, &hello, P_WELCOME, &mut buf).is_some() { Answer::Older } else { Answer::Silence })
+}
+
+/// Host side of a probe. With another key all it says is that it is here.
+pub fn answer_probe(key: &Key, d: &[u8], busy: bool, name: &str) -> Option<Vec<u8>> {
+    // Never answer with more than was sent to somebody unknown.
+    if d.len() < 5 + 32 + 16 {
+        return None;
+    }
+    let mut r = vec![0u8; 512];
+    r[0] = P_STATUS;
+    r[1..5].copy_from_slice(&d[1..5]);
+    let mut hs = Builder::new(NOISE.parse().ok()?).psk(0, key).ok()?.build_responder().ok()?;
+    let mut n = 0;
+    if hs.read_message(&d[5..], &mut [0u8; 2048]).is_ok() {
+        let mut say = vec![1 + busy as u8];
+        say.extend(name.bytes().take(200));
+        n = hs.write_message(&say, &mut r[5..]).ok()?;
+    }
+    r.truncate(5 + n);
+    Some(r)
+}
+
+/// Finds a PC by name or address, with or without a port.
+pub fn resolve(host: &str) -> Result<SocketAddr> {
+    use std::net::ToSocketAddrs;
+    let full = if host.contains(':') { host.to_string() } else { format!("{host}:{DEFAULT_PORT}") };
+    full.to_socket_addrs().with_context(|| format!("looking up {host}"))?.min_by_key(|x| x.is_ipv6()).context("host not found")
+}
+
 /// Host side: answers a hello. Returns the session, its request and the reply bytes.
 pub fn accept(
     sock: &Arc<UdpSocket>,
@@ -437,7 +510,7 @@ impl StreamRx {
         let again = (rtt * 3 / 2).max(4_000);
         if self.next < self.end {
             let since = *self.stalled_since.get_or_insert(now);
-            if now - since > STALL_US && !self.need_key {
+            if now - since > STALL_US.max(rtt * 4) && !self.need_key {
                 self.restart();
             }
         }
@@ -453,7 +526,7 @@ impl StreamRx {
                     continue;
                 }
                 // The tail may simply still be on its way.
-                let tail_late = id + 1 < end || now.saturating_sub(p.last_rx) > 3_000;
+                let tail_late = id + 1 < end || now.saturating_sub(p.last_rx) > rtt.max(3_000);
                 let upto = if tail_late { p.count } else { p.top };
                 missing.extend((0..upto).filter(|&i| !p.got[i]).map(|i| i as u16));
                 if missing.is_empty() {
@@ -492,6 +565,46 @@ fn chunks_or_empty(v: &[u16], n: usize) -> Vec<&[u16]> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn probes_tell_who_is_there() {
+        let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+        host.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let peer = host.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let mut b = [0u8; 2048];
+            for busy in [false, true, true] {
+                let (n, from) = host.recv_from(&mut b).unwrap();
+                host.send_to(&answer_probe(&[7; 32], &b[..n], busy, "P\u{159}\u{ed}zem\u{ed}").unwrap(), from).unwrap();
+            }
+            host
+        });
+        let name = "P\u{159}\u{ed}zem\u{ed}".to_string();
+        assert_eq!(probe(peer, &[7; 32], true).unwrap(), Answer::Ready { name: name.clone(), busy: false });
+        assert_eq!(probe(peer, &[7; 32], true).unwrap(), Answer::Ready { name, busy: true });
+        assert_eq!(probe(peer, &[8; 32], true).unwrap(), Answer::WrongKey);
+        let host = Arc::new(t.join().unwrap());
+        assert_eq!(probe(peer, &[7; 32], false).unwrap(), Answer::Silence);
+        while host.set_nonblocking(true).is_ok() && host.recv_from(&mut [0; 2048]).is_ok() {}
+        host.set_nonblocking(false).unwrap();
+        // An old version ignores probes but answers a hello.
+        let t = std::thread::spawn(move || {
+            let mut b = [0u8; 2048];
+            loop {
+                let (n, from) = host.recv_from(&mut b).unwrap();
+                if b[0] == P_HELLO {
+                    let (_, _, reply) = accept(&host, from, &[7; 32], &b[..n]).unwrap();
+                    host.send_to(&reply, from).unwrap();
+                    break;
+                }
+            }
+        });
+        assert_eq!(probe(peer, &[7; 32], true).unwrap(), Answer::Older);
+        t.join().unwrap();
+        for bad in [&[P_PROBE][..], &[P_PROBE; 52]] {
+            assert_eq!(answer_probe(&[7; 32], bad, false, "x"), None);
+        }
+    }
 
     pub fn pair() -> (Arc<Session>, Arc<Session>, Arc<UdpSocket>, Arc<UdpSocket>) {
         let a = Arc::new(open_socket("127.0.0.1:0".parse().unwrap()).unwrap());

@@ -12,6 +12,9 @@ pub const MAX_PLAIN: usize = MAX_DGRAM - OUTER - TAG;
 pub const P_HELLO: u8 = 1;
 pub const P_WELCOME: u8 = 2;
 pub const P_DATA: u8 = 3;
+/// "Could I connect?" and the answer. Neither disturbs a running session.
+pub const P_PROBE: u8 = 4;
+pub const P_STATUS: u8 = 5;
 
 pub const T_FRAG: u8 = 1;
 pub const T_PING: u8 = 2;
@@ -27,10 +30,12 @@ pub const T_CLIP: u8 = 9;
 pub const T_CLIP_ACK: u8 = 10;
 pub const T_CLIP_ON: u8 = 11;
 /// Sound (number, 1 if it is the last before silence, samples), or the reason
-/// for having none. Sent if the byte after that in a ping is a 1.
+/// for having none. Sent if the byte after that in a ping is a 1, or a 2 for
+/// compressed samples; the packet then has 2 added to its second field.
 pub const T_SOUND: u8 = 12;
 pub const T_NO_SOUND: u8 = 13;
-/// Totals for the diagnostics, sent if one more byte in a ping is a 1.
+/// Totals for the diagnostics, sent if one more byte in a ping is a 1. After it
+/// come the kbit/s the network can take, and the usual round trip in us.
 pub const T_STATS: u8 = 14;
 
 /// A pong ends with up to this many bytes of text if the host has no picture.
@@ -54,6 +59,9 @@ pub fn u32_at(b: &[u8], o: usize) -> Option<u32> {
 pub fn u64_at(b: &[u8], o: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?))
 }
+
+/// Below this the network counts as slow, and sound and clipboard hold back.
+pub const SLOW_KBPS: u32 = 25_000;
 
 /// What the client asks for when it connects.
 #[derive(Clone, Copy, Debug, PartialEq)]

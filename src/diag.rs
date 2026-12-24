@@ -120,6 +120,8 @@ pub struct Second {
     pub window: (i32, i32),
     pub max_fps: u32,
     pub max_mbps: u32,
+    /// What the network was found to take.
+    pub now_mbps: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -148,6 +150,12 @@ fn delay_grade(ms: f64) -> Grade {
 pub struct Line(pub &'static str, pub String, pub Grade);
 
 impl Second {
+    /// The network does not take what the user allows, and the picture needs it.
+    fn slowed(&self) -> bool {
+        let used = self.wire_bytes as f64 * 8e-6 / self.secs.max(0.001);
+        self.now_mbps < self.max_mbps as f64 * 0.9 && used > self.now_mbps * 0.6
+    }
+
     fn loss(&self) -> f64 {
         100.0 * self.lost as f64 / (self.packets + self.lost).max(1) as f64
     }
@@ -205,11 +213,13 @@ impl Second {
         }
 
         let loss = self.loss();
+        let slowed = self.slowed();
+        let most = if slowed { format!("picture held at {:.1} of {}", self.now_mbps, self.max_mbps) } else { format!("picture at most {}", self.max_mbps) };
         let resent = self.host.map_or(String::new(), |h| format!(", {} sent again", h.resent));
         v.push(Line(
             "Data",
-            format!("{:.1} Mbit/s, picture at most {}; {loss:.2} % lost{resent}", self.wire_bytes as f64 * 8e-6 / secs, self.max_mbps),
-            grade(loss, 0.1, 1.0),
+            format!("{:.1} Mbit/s, {most}; {loss:.2} % lost{resent}", self.wire_bytes as f64 * 8e-6 / secs),
+            worse(grade(loss, 0.1, 1.0), if slowed { Warn } else { Good }),
         ));
         v.push(match self.input {
             Some((m, w)) => Line("Input", format!("reaches the host and is confirmed in {m:.1} ms, worst {w:.1}"), grade(m, 15.0, 40.0)),
@@ -235,6 +245,8 @@ impl Second {
             ("The other PC does not answer.", Bad)
         } else if self.loss() >= 1.0 {
             ("The network loses data. A cable helps most.", Bad)
+        } else if self.slowed() {
+            ("The network is full, so the picture gets less data.", Warn)
         } else if ping >= 5.0 {
             ("The network is slow. A cable helps most.", grade(ping, 5.0, 15.0))
         } else if enc >= 15.0 {
@@ -361,7 +373,7 @@ mod tests {
         Second {
             secs: 1.0, shown: 120, wire_bytes: 7_500_000, packets: 5600, delay: Some((13.0, 14.5)), here: Some((5.1, 6.0)),
             ping: Some((0.3, 0.9)), input: Some((1.1, 2.0)), host: Some(host), cpu: 12.0, sound: Some((20.0, 0, 0)),
-            video: (5120, 1440), window: (5120, 1440), max_fps: 144, max_mbps: 80, ..Default::default()
+            video: (5120, 1440), window: (5120, 1440), max_fps: 144, max_mbps: 80, now_mbps: 80.0, ..Default::default()
         }
     }
     fn find(s: &Second, l: &str) -> (String, Grade) {
@@ -390,6 +402,9 @@ mod tests {
         };
         says(Second { packets: 980, lost: 20, ..healthy() }, "loses data");
         says(Second { ping: Some((22.0, 60.0)), ..healthy() }, "network is slow");
+        says(Second { now_mbps: 9.5, ..healthy() }, "network is full");
+        assert_eq!(find(&Second { now_mbps: 40.0, wire_bytes: 1000, ..healthy() }, "Summary").1, Good);
+        assert!(find(&Second { now_mbps: 9.5, ..healthy() }, "Data").0.contains("held at 9.5 of 80"));
         says(Second { here: Some((30.0, 40.0)), ..healthy() }, "This PC is slow");
         says(Second { cpu: 99.0, ..healthy() }, "This PC's processor");
         says(Second { ping: None, ..healthy() }, "does not answer");

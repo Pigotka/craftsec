@@ -11,7 +11,7 @@ use crate::proto::*;
 use crate::sound;
 use anyhow::{Context, Result};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -50,11 +50,14 @@ struct Shared {
     /// New images of the screen, not counting repeats of a still one.
     pictures: AtomicU64,
     clip: clip::Link,
-    want_sound: AtomicBool,
+    want_sound: AtomicU8,
     /// Totals for the client's diagnostics.
     frames: AtomicU64,
     encode_us: AtomicU64,
     send_us: AtomicU64,
+    /// From the client: what the network can take, and its round trip.
+    kbps: AtomicU32,
+    trip: AtomicU64,
 }
 
 impl Shared {
@@ -142,6 +145,11 @@ pub fn run(o: Opts) -> Result<()> {
                     Err(e) => println!("Refused {}: {e} (does it have the same craftsec.key?)", from.ip()),
                 }
             }
+            P_PROBE => {
+                if let Some(r) = answer_probe(&o.key, d, active.is_some(), &pc_name()) {
+                    let _ = sock.send_to(&r, from);
+                }
+            }
             P_DATA => {
                 // A handshake only counts once its owner proves it has the keys,
                 // so a replayed hello cannot throw out the current client.
@@ -208,7 +216,11 @@ fn handle(a: &mut Active, p: &[u8], inj: &mut Injector) -> bool {
                 sh.clip.on.store(true, Relaxed);
                 sh.tx.session.send(&[T_CLIP_ON]);
             }
-            sh.want_sound.store(p.get(10) == Some(&1), Relaxed);
+            sh.want_sound.store(p.get(10).copied().unwrap_or(0), Relaxed);
+            if let (Some(k), Some(t)) = (u32_at(p, 12), u32_at(p, 16)) {
+                sh.kbps.store(k.clamp(500, sh.hello.kbps.max(500)), Relaxed);
+                sh.trip.store(t as u64, Relaxed);
+            }
             if p.get(11) == Some(&1) {
                 sh.tx.session.send(&sh.totals().encode());
             }
@@ -255,11 +267,13 @@ fn start(o: &Opts, session: Session, hello: Hello) -> Active {
         problem: Mutex::new(String::new()),
         born: std::time::Instant::now(),
         pictures: AtomicU64::new(0),
-        clip: clip::Link::new(),
-        want_sound: AtomicBool::new(false),
+        clip: clip::Link::new(hello.kbps),
+        want_sound: AtomicU8::new(0),
         frames: AtomicU64::new(0),
         encode_us: AtomicU64::new(0),
         send_us: AtomicU64::new(0),
+        kbps: AtomicU32::new(hello.kbps),
+        trip: AtomicU64::new(0),
     });
     let (s1, s2, o1) = (sh.clone(), sh.clone(), o.clone());
     let video = std::thread::spawn(move || {
@@ -290,7 +304,7 @@ fn start(o: &Opts, session: Session, hello: Hello) -> Active {
             if let Some(m) = w.poll(s2.want_cursor.swap(false, Relaxed)) {
                 s2.tx.send(K_CURSOR, now_us(), m);
             }
-            s2.clip.tick(now_us(), 0, &|p| s2.tx.session.send(p));
+            s2.clip.tick(now_us(), s2.trip.load(Relaxed), &|p| s2.tx.session.send(p));
             std::thread::sleep(Duration::from_millis(4));
         }
     });
@@ -340,15 +354,38 @@ fn stream(o: &Opts, sh: &Arc<Shared>) -> Result<()> {
     })
 }
 
+/// Keeps to the client's frame rate limit. A display that runs at the same rate
+/// is never held back: that would only add delay.
+struct Pace {
+    step: u64,
+    /// When the last frame was sent, and when it should have been.
+    sent: u64,
+    slot: u64,
+}
+
+impl Pace {
+    fn new(fps: u32) -> Pace {
+        Pace { step: 1_000_000 / fps as u64, sent: 0, slot: 0 }
+    }
+    /// When the next frame may go: a new image, or a repeat of a still one.
+    fn due(&self, fresh: bool) -> u64 {
+        if fresh { self.slot + self.step * 3 / 4 } else { self.sent + self.step * 3 / 2 }
+    }
+    fn sent(&mut self, now: u64) {
+        self.slot = (self.slot + self.step * 19 / 20).max(now.saturating_sub(self.step / 4));
+        self.sent = now;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_loop(
     o: &Opts, sh: &Shared, src: &mut dyn Source, enc: &Encoder, busy: &[AtomicBool; INPUTS], failed: &AtomicBool,
     jobs: Sender<Job>, free: Receiver<usize>, fps: u32, faulty: &dyn Fn() -> bool,
 ) -> Result<()> {
-    let step = 1_000_000 / fps as u64;
+    let mut pace = Pace::new(fps);
     let (mut cur, mut last) = (0usize, None::<usize>);
     let (mut fresh, mut ts, mut refine) = (false, 0u64, 0u32);
-    let (mut sent_at, mut key_at) = (0u64, 0u64);
+    let (mut key_at, mut kbps) = (0u64, sh.hello.kbps);
     let mut key = true;
     let (opened, mut nudged, mut drawn) = (now_us(), 0u64, false);
     // Lasts as long as this thread: keep the screen on while somebody watches.
@@ -357,8 +394,7 @@ fn capture_loop(
         if sh.want_key.swap(false, Relaxed) && now_us() - key_at > 200_000 {
             key = true;
         }
-        // Slightly early is fine: the display already paces us.
-        let due = sent_at + if fresh { step * 3 / 4 } else { step * 3 / 2 };
+        let due = pace.due(fresh);
         let idle = !(fresh || refine > 0 || (key && last.is_some()));
         let wait = if idle { 20 } else { (due.saturating_sub(now_us()) / 1000).min(20) as u32 };
         match src.grab(wait, &enc.inputs[cur])? {
@@ -387,9 +423,9 @@ fn capture_loop(
                 *p = why.into();
             }
         }
-        let input = if fresh && now >= sent_at + step * 3 / 4 {
+        let input = if fresh && now >= pace.due(true) {
             cur
-        } else if !fresh && (key || refine > 0) && now >= sent_at + step * 3 / 2 {
+        } else if !fresh && (key || refine > 0) && now >= pace.due(false) {
             let Some(l) = last.filter(|l| !busy[*l].load(Acquire)) else { continue };
             ts = now;
             l
@@ -397,6 +433,14 @@ fn capture_loop(
             continue;
         };
         let Ok(out) = free.recv() else { break };
+        let want = sh.kbps.load(Relaxed);
+        if want.abs_diff(kbps) > kbps / 40 || (want != kbps && want == sh.hello.kbps) {
+            // Without it the picture is late on a slow network, but still there.
+            if let Err(e) = enc.set_rate(want) {
+                println!("The data rate cannot be changed: {e:#}");
+            }
+            kbps = want;
+        }
         busy[input].store(true, Release);
         let submitted = now_us();
         let mapped = enc.submit(input, out, key, ts)?;
@@ -408,7 +452,7 @@ fn capture_loop(
             key = false;
             refine = REFINE;
         }
-        sent_at = submitted;
+        pace.sent(submitted);
         if fresh {
             fresh = false;
             refine = REFINE;
@@ -469,5 +513,43 @@ pub fn boost_thread() {
     use windows::Win32::System::Threading::*;
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sends the newest image whenever allowed. Returns frames per second and
+    /// the longest time an image had to wait.
+    fn play(display_hz: f64, limit: u32) -> (f64, u64) {
+        let (mut p, mut image, mut waiting, mut n, mut worst) = (Pace::new(limit), 0u64, None, 0, 0);
+        const START: u64 = 1_000_000_000;
+        for t in (START..START + 20_000_000).step_by(100) {
+            if (t - START) as f64 >= image as f64 * 1e6 / display_hz {
+                image += 1;
+                waiting = Some(t);
+            }
+            if let Some(since) = waiting.filter(|_| t >= p.due(true)) {
+                p.sent(t);
+                waiting = None;
+                n += 1;
+                worst = worst.max(t - since);
+            }
+        }
+        (n as f64 / 20.0, worst)
+    }
+
+    #[test]
+    fn frame_rate_limit_holds_without_adding_delay() {
+        for (hz, limit) in [(60.0, 30), (144.0, 30), (144.0, 60), (165.0, 144), (60.0, 20)] {
+            let (fps, _) = play(hz, limit);
+            assert!(fps < limit as f64 * 1.07 && fps > limit as f64 * 0.9, "{hz} Hz limited to {limit}: {fps}");
+        }
+        // Same rate, give or take, or a slower display: every image goes at once.
+        for (hz, limit) in [(144.0, 144), (144.3, 144), (143.8, 144), (60.0, 59), (60.0, 144)] {
+            let (fps, wait) = play(hz, limit);
+            assert!((fps - hz).abs() < 0.3 && wait <= 100, "{hz} Hz with limit {limit}: {fps} fps, waits {wait} us");
+        }
     }
 }

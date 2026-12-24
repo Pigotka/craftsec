@@ -7,6 +7,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::ffi::{c_void, CStr};
 use std::mem::MaybeUninit;
 use std::ptr::{addr_of_mut, null_mut};
+use std::sync::Mutex;
 use windows::core::{s, w, Interface};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_BIND_RENDER_TARGET};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -22,6 +23,9 @@ pub struct Encoder {
     regs: Vec<*mut c_void>,
     outs: Vec<*mut c_void>,
     size: (u32, u32),
+    fps: u32,
+    /// Settings in use, and what points at them, for changing the data rate.
+    setup: Option<Mutex<(Raw<NV_ENC_PRESET_CONFIG>, Raw<NV_ENC_INITIALIZE_PARAMS>)>>,
 }
 // NVENC allows submitting on one thread and collecting output on another.
 unsafe impl Send for Encoder {}
@@ -68,7 +72,7 @@ impl Encoder {
             // Only integers and nullable function pointers: all-zero is valid.
             Box::new(std::ptr::read(list.p()))
         };
-        let mut e = Encoder { f, enc: null_mut(), inputs: vec![], regs: vec![], outs: vec![], size: (w, h) };
+        let mut e = Encoder { f, enc: null_mut(), inputs: vec![], regs: vec![], outs: vec![], size: (w, h), fps, setup: None };
 
         let mut open = Raw::<NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS>::new();
         unsafe {
@@ -141,6 +145,7 @@ impl Encoder {
         }
         call!(e, nvEncInitializeEncoder(e.enc, init.p()))
             .with_context(|| format!("HEVC {w}x{h} at {fps} fps"))?;
+        e.setup = Some(Mutex::new((pre, init)));
 
         for _ in 0..INPUTS {
             let t = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 1, D3D11_BIND_RENDER_TARGET, false)?;
@@ -180,6 +185,22 @@ impl Encoder {
             }
         }
         Err(anyhow!("{what}: {r:?} {detail}"))
+    }
+
+    /// Changes the data rate from the next frame on, without a key frame.
+    pub fn set_rate(&self, kbps: u32) -> Result<()> {
+        let mut s = self.setup.as_ref().context("encoder is not ready")?.lock().unwrap();
+        let mut r = Raw::<NV_ENC_RECONFIGURE_PARAMS>::new();
+        unsafe {
+            let rc = &mut (*addr_of_mut!((*s.0.p()).presetCfg)).rcParams;
+            rc.averageBitRate = kbps * 1000;
+            rc.maxBitRate = kbps * 1000;
+            rc.vbvBufferSize = (kbps as u64 * 1000 / self.fps as u64) as u32;
+            rc.vbvInitialDelay = rc.vbvBufferSize;
+            (*r.p()).version = NV_ENC_RECONFIGURE_PARAMS_VER;
+            std::ptr::copy_nonoverlapping(s.1.p(), addr_of_mut!((*r.p()).reInitEncodeParams), 1);
+        }
+        call!(self, nvEncReconfigureEncoder(self.enc, r.p()))
     }
 
     /// Starts encoding `inputs[input]` into output slot `out`; returns at once.
