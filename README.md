@@ -4,8 +4,9 @@ Low-latency GPU remote desktop for a home LAN. One Rust program, used as both ho
 
 ## Set up
 
-`dist` holds the program: `craftsec.exe` and `craftsec.key`. Copy that folder to your main PC. Everyone with the key can
-control your PCs. (No key yet? `craftsec keygen`, once.)
+Unpack the zip from [Releases](https://github.com/Pigotka/craftsec/releases), or build the program yourself (see Develop).
+Run `craftsec keygen` in that folder once, then copy `craftsec.exe` and `craftsec.key` to every PC. Everyone with the key can
+control your PCs, so keep it private. The program is not signed, so Windows may warn before it first runs.
 
 1. On each PC you want to control, as administrator: `craftsec install`. It shares the PC as a service, also at the
    sign-in screen and after a restart. It copies itself to `Program Files\craftsec` and opens UDP 47800 to the local
@@ -49,6 +50,9 @@ Not there yet: microphone, copying files, AMD/Intel hosts, HDR, 4:4:4 colour, se
 Needs [Rust](https://rustup.rs) with the `x86_64-pc-windows-gnu` toolchain, and GCC from [MinGW-w64](https://winlibs.com) on
 PATH. `.\build.ps1` builds the program into `dist`; `cargo test` runs the tests. If your tools are not on PATH, set it in a
 file `dev.local.ps1`, which `build.ps1` runs first and git ignores.
+
+To release: raise `version` in `Cargo.toml`, push, and press **Run workflow** under Actions > Build and release. GitHub then
+tests, builds and publishes the zip. Pushing the tag `vX.Y.Z` does the same.
 `cargo test -- --ignored` checks system keys and needs an unlocked desktop.
 
 Benchmark without a second PC:

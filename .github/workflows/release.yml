@@ -1,0 +1,65 @@
+# Every push is tested and built. To release: raise `version` in Cargo.toml,
+# push, then press "Run workflow" on the Actions page (or push the tag vX.Y.Z).
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST: 1.100.1-x86_64-pc-windows-gnu
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install $env:RUST --profile minimal && rustup default $env:RUST
+      - run: cargo test --locked
+
+  build:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install $env:RUST --profile minimal && rustup default $env:RUST
+      - run: cargo build --release --locked
+      - id: package
+        run: .\package.ps1
+      - run: .\target\release\craftsec.exe help
+      - uses: actions/upload-artifact@v7
+        with:
+          name: craftsec
+          path: target/package/*.zip
+          if-no-files-found: error
+
+  release:
+    needs: [test, build]
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: craftsec
+      - name: Check the version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$TAG" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME but Cargo.toml says $TAG."; exit 1
+          fi
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "::error::$TAG is already released. Raise the version in Cargo.toml first."; exit 1
+          fi
+      - run: gh release create "$TAG" ./*.zip --target "$GITHUB_SHA" --title "craftsec $TAG" --generate-notes
