@@ -26,6 +26,10 @@ pub const T_BYE: u8 = 8;
 pub const T_CLIP: u8 = 9;
 pub const T_CLIP_ACK: u8 = 10;
 pub const T_CLIP_ON: u8 = 11;
+/// Sound (number, 1 if it is the last before silence, samples), or the reason
+/// for having none. Sent if the byte after that in a ping is a 1.
+pub const T_SOUND: u8 = 12;
+pub const T_NO_SOUND: u8 = 13;
 
 /// A pong ends with up to this many bytes of text if the host has no picture.
 pub const PROBLEM_MAX: usize = 500;

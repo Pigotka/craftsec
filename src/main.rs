@@ -12,6 +12,7 @@ mod nv;
 mod proto;
 mod render;
 mod service;
+mod sound;
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -38,6 +39,7 @@ ONCE, FOR ALL PCS
 OPTIONS
   connect  --windowed [WxH]  --fps N  --mbps N (default 80)  --vsync  --stats
            --no-clipboard      do not share copied text and pictures
+           --no-sound          do not play the other PC's sound
   install  --display N       which display, as listed by `craftsec displays`
   any      --key FILE
 
@@ -226,6 +228,7 @@ fn run() -> Result<()> {
             };
             let mut o = client::Opts {
                 peer: SocketAddr::from(([0, 0, 0, 0], 0)),
+                name: String::new(),
                 key: net::load_key(&key_path)?,
                 hello,
                 windowed,
@@ -233,6 +236,7 @@ fn run() -> Result<()> {
                 stats: a.flag("--stats"),
                 no_input: a.flag("--no-input"),
                 no_clipboard: a.flag("--no-clipboard"),
+                no_sound: a.flag("--no-sound"),
                 seconds: a.parse("--seconds")?,
                 dump: a.value("--dump")?,
                 background: a.flag("--background"),
@@ -243,6 +247,7 @@ fn run() -> Result<()> {
             }
             let host = a.0.remove(0);
             a.done()?;
+            o.name = host.clone();
             let host = if host.contains(':') { host } else { format!("{host}:{}", proto::DEFAULT_PORT) };
             o.peer = host
                 .to_socket_addrs()

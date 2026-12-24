@@ -23,6 +23,8 @@ The client takes your keyboard and mouse only while it shows a current picture. 
 gives them back.
 The clipboard is shared both ways: text, rich text and pictures up to 64 MB, but no files. What you copy on the client goes to
 the host once you turn to its window. `connect --no-clipboard` turns it off.
+You hear the host's sound; set its volume in the Windows volume mixer, or use `connect --no-sound`. The host needs an active
+sound output, even if nothing is plugged into it.
 Ctrl+Alt+Del cannot be forwarded; use Ctrl+Shift+Esc for Task Manager. `craftsec help` lists all options.
 
 ## How it works
@@ -36,13 +38,17 @@ Client: UDP -> D3D11 video decoder -> video processor -> tearing present. Raw fr
 - The mouse cursor is drawn by the client from the host's cursor shape, so it moves without network delay.
 - `capture.rs`: capture has its own D3D device, because `AcquireNextFrame` holds the device lock while it waits.
 - `clip.rs`: clipboard transfer in acknowledged chunks beside the video, limited to about 200 Mbit/s.
+- `sound.rs`: uncompressed sound, every packet sent twice. The client keeps about 20 ms waiting, more if packets arrive
+  unevenly, and plays minimally faster or slower to match the host's clock.
 - `service.rs`: keeps a SYSTEM host in the session that owns the screen; the client reconnects when that changes.
 
-Not there yet: sound, copying files, AMD/Intel hosts, HDR, 4:4:4 colour, several monitors at once.
+Not there yet: microphone, copying files, AMD/Intel hosts, HDR, 4:4:4 colour, several monitors at once.
 
 ## Develop
 
-`. .\dev.ps1` puts the toolchain in `D:\Dev` on PATH. Then `cargo test`, `cargo build --release`.
+Needs [Rust](https://rustup.rs) with the `x86_64-pc-windows-gnu` toolchain, and GCC from [MinGW-w64](https://winlibs.com) on
+PATH. `.\build.ps1` builds the program into `dist`; `cargo test` runs the tests. If your tools are not on PATH, set it in a
+file `dev.local.ps1`, which `build.ps1` runs first and git ignores.
 `cargo test -- --ignored` checks system keys and needs an unlocked desktop.
 
 Benchmark without a second PC:

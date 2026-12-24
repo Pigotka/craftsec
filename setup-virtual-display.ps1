@@ -1,7 +1,9 @@
 # Replaces an installed Virtual Display Driver with the 24.12.24 release, the
 # one that works on Windows 10. Run as administrator. -Check changes nothing.
+# -DriverDir is the unpacked driver from
+# https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/24.12.24
 param(
-    [string]$DriverDir = 'D:\Dev\dl\virtual-display-24.12.24\files',
+    [Parameter(Mandatory)][string]$DriverDir,
     [switch]$Check
 )
 $ErrorActionPreference = 'Stop'

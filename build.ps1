@@ -1,5 +1,6 @@
 # Builds the program into dist\, the only folder to run it from or copy to other PCs.
-. "$PSScriptRoot\dev.ps1"
+# Settings of this PC, such as where its Rust is, if the tools are not on PATH.
+if (Test-Path "$PSScriptRoot\dev.local.ps1") { . "$PSScriptRoot\dev.local.ps1" }
 Push-Location $PSScriptRoot
 cargo build --release
 if ($?) {

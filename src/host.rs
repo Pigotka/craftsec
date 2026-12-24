@@ -7,6 +7,7 @@ use crate::gfx::*;
 use crate::input::*;
 use crate::net::*;
 use crate::proto::*;
+use crate::sound;
 use anyhow::{Context, Result};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
@@ -48,6 +49,7 @@ struct Shared {
     /// New images of the screen, not counting repeats of a still one.
     pictures: AtomicU64,
     clip: clip::Link,
+    want_sound: AtomicBool,
 }
 
 struct Active {
@@ -185,6 +187,7 @@ fn handle(a: &mut Active, p: &[u8], inj: &mut Injector) -> bool {
                 sh.clip.on.store(true, Relaxed);
                 sh.tx.session.send(&[T_CLIP_ON]);
             }
+            sh.want_sound.store(p.get(10) == Some(&1), Relaxed);
         }
         Some(&T_NACK) => {
             if !sh.tx.retransmit(p) {
@@ -229,6 +232,7 @@ fn start(o: &Opts, session: Session, hello: Hello) -> Active {
         born: std::time::Instant::now(),
         pictures: AtomicU64::new(0),
         clip: clip::Link::new(),
+        want_sound: AtomicBool::new(false),
     });
     let (s1, s2, o1) = (sh.clone(), sh.clone(), o.clone());
     let video = std::thread::spawn(move || {
@@ -251,6 +255,8 @@ fn start(o: &Opts, session: Session, hello: Hello) -> Active {
     // copied here before the client came stays here.
     let s3 = sh.clone();
     std::thread::spawn(move || clip::run(&s3.clip, true, || s3.stop.load(Relaxed), || true));
+    let s4 = sh.clone();
+    std::thread::spawn(move || sound::capture(&s4.want_sound, || s4.stop.load(Relaxed), |p| s4.tx.session.send(p)));
     let cursor = std::thread::spawn(move || {
         let mut w = CursorWatch::default();
         while !s2.stop.load(Relaxed) {

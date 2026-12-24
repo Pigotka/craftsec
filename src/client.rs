@@ -7,6 +7,7 @@ use crate::host::boost_thread;
 use crate::net::*;
 use crate::proto::*;
 use crate::render::*;
+use crate::sound;
 use anyhow::{anyhow, Context, Result};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -14,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, Ordering:
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -24,6 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub struct Opts {
     pub peer: SocketAddr,
+    /// The host as the user typed it, for the window title.
+    pub name: String,
     pub key: Key,
     pub hello: Hello,
     /// Window size, or None for full screen.
@@ -32,6 +35,7 @@ pub struct Opts {
     pub stats: bool,
     pub no_input: bool,
     pub no_clipboard: bool,
+    pub no_sound: bool,
     pub seconds: Option<u64>,
     pub dump: Option<String>,
     /// Test aids: do not take the focus; lose some of our packets.
@@ -95,6 +99,8 @@ struct Shared {
     note: Mutex<String>,
     keys: Mutex<KeyOwner>,
     clip: clip::Link,
+    sound: sound::Player,
+    name: String,
 }
 
 /// Remembers which key presses went to the host, so that each release goes
@@ -160,14 +166,21 @@ impl Shared {
         self.picture.store(false, Relaxed);
         self.problem.lock().unwrap().clear();
         self.clip.reset();
+        self.sound.reset();
         // The host may have rebooted, which resets its clock.
         self.rtt.store(1_000_000, Relaxed);
         self.last_rx.store(now_us(), Relaxed);
     }
 
-    fn set_title(&self, t: PCWSTR) {
+    /// Names the host, and what is unusual right now.
+    fn set_title(&self, lost: bool) {
+        let note = match (lost, self.immersive.load(Relaxed)) {
+            (true, _) => " (reconnecting...)",
+            (_, false) => " (immersive mode off)",
+            _ => "",
+        };
         unsafe {
-            let _ = SetWindowTextW(HWND(self.hwnd.load(Relaxed) as *mut _), t);
+            let _ = SetWindowTextW(HWND(self.hwnd.load(Relaxed) as *mut _), &HSTRING::from(format!("{}{note}", self.name)));
         }
     }
 
@@ -260,6 +273,8 @@ pub fn run(o: Opts) -> Result<()> {
         note: Mutex::new(String::new()),
         keys: Mutex::new(KeyOwner([false; 256])),
         clip: clip::Link::new(),
+        sound: sound::Player::new(same_pc(o.peer)),
+        name: o.name.clone(),
     });
     APP.set(app.clone()).ok().context("client already running")?;
 
@@ -281,6 +296,12 @@ pub fn run(o: Opts) -> Result<()> {
         });
     }
 
+    let sound = !o.no_sound;
+    if sound {
+        let a = app.clone();
+        std::thread::spawn(move || a.sound.play(|| a.stop.load(Relaxed)));
+    }
+
     let (tx, frames) = channel();
     let (a, sk) = (app.clone(), sock.clone());
     std::thread::spawn(move || {
@@ -294,7 +315,7 @@ pub fn run(o: Opts) -> Result<()> {
                 if let Ok(s) = dial.take().unwrap().finish(&buf[..n], sk.clone()) {
                     a.adopt(s);
                     (session, win) = (a.session(), ReplayWindow::new());
-                    a.set_title(w!("craftsec"));
+                    a.set_title(false);
                 }
                 continue;
             }
@@ -318,6 +339,7 @@ pub fn run(o: Opts) -> Result<()> {
                 Some(&T_PONG) => on_pong(&a, p, now),
                 Some(&T_CLIP_ON) => a.clip.on.store(share, Relaxed),
                 Some(&(T_CLIP | T_CLIP_ACK)) if share => a.clip.handle(p, &|r| session.send(r)),
+                Some(&(T_SOUND | T_NO_SOUND)) if sound => a.sound.handle(p),
                 Some(&T_INPUT_ACK) => {
                     if let Some(next) = u32_at(p, 1) {
                         let mut q = a.input.lock().unwrap();
@@ -353,7 +375,7 @@ pub fn run(o: Opts) -> Result<()> {
                 // so a short silence is normal: keep calling.
                 let mut d = a.dialing.lock().unwrap();
                 if d.is_none() {
-                    a.set_title(w!("craftsec (reconnecting...)"));
+                    a.set_title(true);
                     *d = Dialing::new(peer, &key, hello).ok();
                 }
                 if let Some(d) = d.as_ref() {
@@ -367,7 +389,7 @@ pub fn run(o: Opts) -> Result<()> {
             if n % 10 == 0 {
                 let mut p = vec![T_PING];
                 p.extend(now.to_le_bytes());
-                p.push(share as u8);
+                p.extend([share as u8, sound as u8]);
                 a.session().send(&p);
             }
             let ctl = a.rx.lock().unwrap().tick(now, rtt);
@@ -412,6 +434,13 @@ pub fn run(o: Opts) -> Result<()> {
     let _ = ticker.join();
     let e = app.error.lock().unwrap().take();
     e.map_or(Ok(()), |e| Err(anyhow!(e)))
+}
+
+/// Whether that address is one of ours.
+fn same_pc(peer: SocketAddr) -> bool {
+    let any = if peer.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    let ours = std::net::UdpSocket::bind(any).and_then(|s| s.connect(peer).and_then(|_| s.local_addr()));
+    ours.is_ok_and(|a| a.ip() == peer.ip())
 }
 
 fn on_pong(a: &Shared, p: &[u8], now: u64) {
@@ -477,13 +506,14 @@ fn render_loop(
         if now - since > 1_000_000 {
             if stats {
                 println!(
-                    "client: {:5.1} fps  {:6.1} Mbit/s  rtt {:.2} ms  capture-to-arrival {} ms  capture-to-present {} ms (median/p99)  longest gap {:.1} ms",
+                    "client: {:5.1} fps  {:6.1} Mbit/s  rtt {:.2} ms  capture-to-arrival {} ms  capture-to-present {} ms (median/p99)  longest gap {:.1} ms  {}",
                     shown as f64 * 1e6 / (now - since) as f64,
                     bytes as f64 * 8.0 / (now - since) as f64,
                     a.rtt.load(Relaxed) as f64 / 1000.0,
                     arrive.show(),
                     glass.show(),
                     worst_gap as f64 / 1000.0,
+                    a.sound.stats(),
                 );
             }
             (since, shown, bytes, worst_gap) = (now, 0, 0, 0);
@@ -573,7 +603,7 @@ fn create_window(o: &Opts, a: &Shared) -> Result<HWND> {
         let quiet = o.no_input || o.background;
         let ex = if quiet { WS_EX_NOACTIVATE } else { WINDOW_EX_STYLE(0) };
         let h = CreateWindowExW(
-            ex, w!("craftsec"), w!("craftsec"), style, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None,
+            ex, w!("craftsec"), &HSTRING::from(&o.name), style, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None,
             Some(inst.into()), None,
         )?;
         a.hwnd.store(h.0 as isize, Relaxed);
@@ -615,7 +645,7 @@ unsafe fn show_note(h: HWND, text: &str) {
         FONT.store(f.0 as isize, Relaxed);
         SendMessageW(n, WM_SETFONT, Some(WPARAM(f.0 as usize)), None);
     }
-    let _ = SetWindowTextW(n, &windows::core::HSTRING::from(text));
+    let _ = SetWindowTextW(n, &HSTRING::from(text));
     let mut r = RECT::default();
     let _ = GetWindowRect(h, &mut r);
     let wide = (r.right - r.left).min(dpi * 9);
@@ -873,9 +903,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_COMMAND => match VIRTUAL_KEY(wp.0 as u16) {
             VK_Q => a.quit(),
             VK_I => {
-                let on = !a.immersive.fetch_xor(true, Relaxed);
+                a.immersive.fetch_xor(true, Relaxed);
                 *a.mods.lock().unwrap() = Mods::default();
-                let _ = SetWindowTextW(h, if on { w!("craftsec") } else { w!("craftsec (immersive mode off)") });
+                a.set_title(now_us().saturating_sub(a.last_rx.load(Relaxed)) > LOST_US);
             }
             VK_M => set_relative(a, h, a.live.load(Relaxed) && !a.relative.load(Relaxed)),
             VK_F => toggle_fullscreen(h),
