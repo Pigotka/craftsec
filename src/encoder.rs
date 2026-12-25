@@ -3,6 +3,7 @@
 
 use crate::gfx::Gpu;
 use crate::nv::*;
+use crate::proto::SLOW_KBPS;
 use anyhow::{anyhow, bail, Context, Result};
 use std::ffi::{c_void, CStr};
 use std::mem::MaybeUninit;
@@ -15,6 +16,13 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD
 
 pub const INPUTS: usize = 4;
 pub const OUTPUTS: usize = 3;
+/// Slices of a frame, if it is to be read while it is still being encoded. They
+/// cost a little quality, which only shows at low data rates.
+const SLICES: usize = 8;
+const SLICES_SLOW: usize = 4;
+
+/// Pause between questions for the next part.
+const PART_WAIT: std::time::Duration = std::time::Duration::from_micros(300);
 
 pub struct Encoder {
     f: Box<NV_ENCODE_API_FUNCTION_LIST>,
@@ -24,6 +32,8 @@ pub struct Encoder {
     outs: Vec<*mut c_void>,
     size: (u32, u32),
     fps: u32,
+    /// More than one if frames can be read in parts.
+    slices: usize,
     /// Settings in use, and what points at them, for changing the data rate.
     setup: Option<Mutex<(Raw<NV_ENC_PRESET_CONFIG>, Raw<NV_ENC_INITIALIZE_PARAMS>)>>,
 }
@@ -56,7 +66,11 @@ impl<T> Raw<T> {
 }
 
 impl Encoder {
-    pub fn new(gpu: &Gpu, w: u32, h: u32, fps: u32, kbps: u32, inputs: usize, outputs: usize) -> Result<Encoder> {
+    /// `parts`: `finish` hands out frames piece by piece, if the card can do that.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        gpu: &Gpu, w: u32, h: u32, fps: u32, kbps: u32, inputs: usize, outputs: usize, parts: bool,
+    ) -> Result<Encoder> {
         type Create = unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS;
         let mut list = Raw::<NV_ENCODE_API_FUNCTION_LIST>::new();
         let f = unsafe {
@@ -72,7 +86,7 @@ impl Encoder {
             // Only integers and nullable function pointers: all-zero is valid.
             Box::new(std::ptr::read(list.p()))
         };
-        let mut e = Encoder { f, enc: null_mut(), inputs: vec![], regs: vec![], outs: vec![], size: (w, h), fps, setup: None };
+        let mut e = Encoder { f, enc: null_mut(), inputs: vec![], regs: vec![], outs: vec![], size: (w, h), fps, slices: 1, setup: None };
 
         let mut open = Raw::<NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS>::new();
         unsafe {
@@ -87,6 +101,9 @@ impl Encoder {
         e.enc = enc;
 
         let (codec, preset) = (NV_ENC_CODEC_HEVC_GUID, NV_ENC_PRESET_P1_GUID);
+        if parts && e.can(codec, NV_ENC_CAPS::NV_ENC_CAPS_SUPPORT_SUBFRAME_READBACK).unwrap_or(false) {
+            e.slices = if kbps < SLOW_KBPS { SLICES_SLOW } else { SLICES };
+        }
         let tuning = NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
         let mut pre = Raw::<NV_ENC_PRESET_CONFIG>::new();
         unsafe {
@@ -113,7 +130,7 @@ impl Encoder {
             hc.set_repeatSPSPPS(1);
             hc.maxNumRefFramesInDPB = 1;
             hc.sliceMode = 3;
-            hc.sliceModeData = 1;
+            hc.sliceModeData = e.slices as u32;
             let vui = &mut hc.hevcVUIParameters;
             vui.videoSignalTypePresentFlag = 1;
             vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT::NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
@@ -142,6 +159,8 @@ impl Encoder {
             (*p).enablePTD = 1;
             (*p).encodeConfig = cfg;
             (*p).tuningInfo = tuning;
+            (*p).set_reportSliceOffsets((e.slices > 1) as u32);
+            (*p).set_enableSubFrameWrite((e.slices > 1) as u32);
         }
         call!(e, nvEncInitializeEncoder(e.enc, init.p()))
             .with_context(|| format!("HEVC {w}x{h} at {fps} fps"))?;
@@ -185,6 +204,16 @@ impl Encoder {
             }
         }
         Err(anyhow!("{what}: {r:?} {detail}"))
+    }
+
+    fn can(&self, codec: GUID, what: NV_ENC_CAPS) -> Result<bool> {
+        let (mut q, mut v) = (Raw::<NV_ENC_CAPS_PARAM>::new(), 0);
+        unsafe {
+            (*q.p()).version = NV_ENC_CAPS_PARAM_VER;
+            (*q.p()).capsToQuery = what;
+        }
+        call!(self, nvEncGetEncodeCaps(self.enc, codec, q.p(), &mut v))?;
+        Ok(v == 1)
     }
 
     /// Changes the data rate from the next frame on, without a key frame.
@@ -232,21 +261,49 @@ impl Encoder {
         Ok(mapped)
     }
 
-    /// Waits for slot `out` and returns its bitstream.
-    pub fn finish(&self, out: usize, mapped: Mapped) -> Result<Vec<u8>> {
-        let mut l = Raw::<NV_ENC_LOCK_BITSTREAM>::new();
-        unsafe {
-            (*l.p()).version = NV_ENC_LOCK_BITSTREAM_VER;
-            (*l.p()).outputBitstream = self.outs[out];
+    /// Waits for slot `out` and hands its bitstream to `take`, in one or more
+    /// pieces. The last one comes with a true, once the frame is complete.
+    pub fn finish(&self, out: usize, mapped: Mapped, mut take: impl FnMut(&[u8], bool)) -> Result<()> {
+        let (mut taken, mut slices, started) = (0, 0, std::time::Instant::now());
+        loop {
+            // Sleeps between questions, or a processor core would be busy with
+            // them. The end is waited for, as it must not be slept through.
+            let wait = slices + 2 >= self.slices || started.elapsed().as_millis() > 50;
+            let mut l = Raw::<NV_ENC_LOCK_BITSTREAM>::new();
+            let mut offsets = [0u32; SLICES * 2];
+            unsafe {
+                (*l.p()).version = NV_ENC_LOCK_BITSTREAM_VER;
+                (*l.p()).outputBitstream = self.outs[out];
+                (*l.p()).sliceOffsets = offsets.as_mut_ptr();
+                (*l.p()).set_doNotWait(!wait as u32);
+            }
+            let r = call!(self, nvEncLockBitstream(self.enc, l.p()));
+            if wait {
+                r?;
+            } else if r.is_err() {
+                std::thread::sleep(PART_WAIT);
+                continue;
+            }
+            let (data, done) = unsafe {
+                let l = l.p();
+                slices = (*l).numSlices as usize;
+                // 2: the whole frame is there.
+                let done = wait || (*l).hwEncodeStatus == 2;
+                (std::slice::from_raw_parts((*l).bitstreamBufferPtr as *const u8, (*l).bitstreamSizeInBytes as usize), done)
+            };
+            if done || data.len() > taken {
+                take(&data[taken.min(data.len())..], done);
+                taken = data.len();
+            }
+            call!(self, nvEncUnlockBitstream(self.enc, self.outs[out]))?;
+            if done {
+                break;
+            }
+            if slices + 2 < self.slices {
+                std::thread::sleep(PART_WAIT);
+            }
         }
-        call!(self, nvEncLockBitstream(self.enc, l.p()))?;
-        let data = unsafe {
-            let (p, n) = ((*l.p()).bitstreamBufferPtr, (*l.p()).bitstreamSizeInBytes);
-            std::slice::from_raw_parts(p as *const u8, n as usize).to_vec()
-        };
-        call!(self, nvEncUnlockBitstream(self.enc, self.outs[out]))?;
-        call!(self, nvEncUnmapInputResource(self.enc, mapped.0))?;
-        Ok(data)
+        call!(self, nvEncUnmapInputResource(self.enc, mapped.0))
     }
 }
 

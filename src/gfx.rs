@@ -62,6 +62,70 @@ pub fn wide_str(w: &[u16]) -> String {
     String::from_utf16_lossy(&w[..w.iter().position(|&c| c == 0).unwrap_or(w.len())])
 }
 
+/// NV_SET_SLEEP_MODE_PARAMS_V1 from NVIDIA's public nvapi.h.
+#[repr(C)]
+struct SleepMode {
+    version: u32,
+    low_latency: u8,
+    boost: u8,
+    min_interval_us: u32,
+    markers: u8,
+    reserved: [u8; 31],
+}
+type SetSleepMode = unsafe extern "C" fn(*mut std::ffi::c_void, *mut SleepMode) -> i32;
+
+fn set_sleep_mode() -> Option<SetSleepMode> {
+    use windows::core::{s, w};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    static F: std::sync::OnceLock<Option<SetSleepMode>> = std::sync::OnceLock::new();
+    *F.get_or_init(|| unsafe {
+        let dll = LoadLibraryExW(w!("nvapi64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let query = GetProcAddress(dll, s!("nvapi_QueryInterface"))?;
+        let query: unsafe extern "C" fn(u32) -> *const std::ffi::c_void = std::mem::transmute(query);
+        let (init, set) = (query(0x0150e828), query(0xac1ca9e0));
+        if init.is_null() || set.is_null() {
+            return None;
+        }
+        let init: unsafe extern "C" fn() -> i32 = std::mem::transmute(init);
+        (init() == 0).then(|| std::mem::transmute::<*const std::ffi::c_void, SetSleepMode>(set))
+    })
+}
+
+/// Keeps an NVIDIA card at full clock while pictures flow, as games do with
+/// "Reflex + Boost". Our work comes in short bursts, which the driver takes for
+/// little load: it clocks down, and every frame takes longer. The driver forgets
+/// the wish together with the device. Other cards just stay as they are.
+pub struct FullClock {
+    gpu: Gpu,
+    on: bool,
+    busy_at: u64,
+}
+
+impl FullClock {
+    pub fn new(gpu: &Gpu) -> FullClock {
+        FullClock { gpu: gpu.clone(), on: false, busy_at: 0 }
+    }
+
+    /// Call often; with a picture after it is on its way, as asking can take a
+    /// millisecond. With a still picture the card may rest after a while.
+    pub fn update(&mut self, now: u64, picture: bool) {
+        if picture {
+            self.busy_at = now;
+        }
+        let on = self.busy_at > 0 && now.saturating_sub(self.busy_at) < 5_000_000;
+        if on != self.on {
+            self.on = on;
+            self.ask(on);
+        }
+    }
+
+    fn ask(&self, on: bool) -> bool {
+        let version = std::mem::size_of::<SleepMode>() as u32 | 1 << 16;
+        let mut m = SleepMode { version, low_latency: on as u8, boost: on as u8, min_interval_us: 0, markers: 0, reserved: [0; 31] };
+        set_sleep_mode().is_some_and(|f| unsafe { f(self.gpu.dev.as_raw(), &mut m) == 0 })
+    }
+}
+
 impl Gpu {
     pub fn new(adapter: &IDXGIAdapter1) -> Result<Gpu> {
         let (mut dev, mut ctx) = (None, None);
@@ -177,4 +241,31 @@ pub fn write_bmp(path: &str, w: u32, h: u32, bgra: &[u8]) -> Result<()> {
     f.extend(bgra);
     std::fs::write(path, f)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs an NVIDIA card.
+    #[test]
+    #[ignore]
+    fn driver_takes_the_wish_for_full_clock() {
+        let c = FullClock::new(&Gpu::nvidia().unwrap());
+        for on in [true, false, true] {
+            let t = now_us();
+            assert!(c.ask(on));
+            println!("{on}: {} us", now_us() - t);
+        }
+    }
+
+    #[test]
+    fn full_clock_only_while_pictures_flow() {
+        let mut c = FullClock::new(&Gpu::software().unwrap());
+        let mut at = |s: u64, picture| {
+            c.update(s * 1_000_000, picture);
+            c.on
+        };
+        assert!(!at(1, false) && at(2, true) && at(6, false) && !at(7, false) && !at(60, false) && at(61, true));
+    }
 }

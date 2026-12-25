@@ -47,6 +47,7 @@ pub const T_STATS: u8 = 14;
 pub const PROBLEM_MAX: usize = 500;
 
 /// Fragment header: type, message id, index, count, message kind, timestamp.
+/// The count is 0 while the end of the message is not known yet.
 pub const FRAG_HDR: usize = 1 + 4 + 2 + 2 + 1 + 8;
 
 /// Message kinds carried by the ordered, reliable host-to-client stream.
@@ -80,6 +81,8 @@ pub struct Hello {
     /// Size of the largest packets, and of the hello itself. 0 in older
     /// versions, which always use MAX_DGRAM.
     pub size: u16,
+    /// It takes messages whose length is not known yet when they begin.
+    pub parts: bool,
 }
 
 /// A packet size sent by the other side, if there is a usable one.
@@ -95,6 +98,7 @@ impl Hello {
         v.push(self.detail as u8);
         if self.size > 0 {
             v.extend(self.size.to_le_bytes());
+            v.push(self.parts as u8);
             v.resize(self.size as usize - HELLO_OVER, 0);
         }
         v
@@ -108,6 +112,7 @@ impl Hello {
             kbps: u32_at(b, 4)?.clamp(1_000, 800_000),
             detail: b.get(8) == Some(&1),
             size: size_at(b, 9).unwrap_or(0),
+            parts: b.get(11) == Some(&1),
         })
     }
 }
@@ -183,10 +188,11 @@ mod tests {
     }
     #[test]
     fn hello_round_trip() {
-        let h = Hello { fps: 120, kbps: 80_000, detail: true, size: 1200 };
+        let h = Hello { fps: 120, kbps: 80_000, detail: true, size: 1200, parts: true };
         // Older clients say nothing about details, or about the packet size.
-        assert_eq!(Hello::decode(&h.encode()[..8]), Some(Hello { detail: false, size: 0, ..h }));
-        assert_eq!(Hello::decode(&h.encode()[..9]), Some(Hello { size: 0, ..h }));
+        assert_eq!(Hello::decode(&h.encode()[..8]), Some(Hello { detail: false, size: 0, parts: false, ..h }));
+        assert_eq!(Hello::decode(&h.encode()[..9]), Some(Hello { size: 0, parts: false, ..h }));
+        assert_eq!(Hello::decode(&h.encode()[..11]), Some(Hello { parts: false, ..h }));
         assert_eq!(Hello::decode(&h.encode()), Some(h));
         assert_eq!(h.encode().len() + HELLO_OVER, 1200);
         let mut odd = h.encode();

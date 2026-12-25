@@ -623,6 +623,7 @@ fn render_loop(
 ) -> Result<()> {
     let gpu = Gpu::any_hardware()?;
     let mut dec = Decoder::new(&gpu)?;
+    let mut clock = FullClock::new(&gpu);
     let (w, h) = unpack(a.window.load(Relaxed));
     let mut out = Renderer::new(&gpu, hwnd, w as u32, h as u32, vsync)?;
     let started = now_us();
@@ -645,6 +646,7 @@ fn render_loop(
             }
         }
         let now = now_us();
+        clock.update(now, false);
         if secs.is_some_and(|s| now - started > s * 1_000_000) {
             println!("client: {total_shown} frames shown in total");
             a.quit();
@@ -764,6 +766,7 @@ fn render_loop(
         let snap = if now_us() > dump_at { dump.take() } else { None };
         out.show(&dec, last.unwrap(), snap.as_deref(), stats || panel)?;
         let now = now_us();
+        clock.update(now, true);
         a.beat.store(now, Relaxed);
         a.picture.store(true, Relaxed);
         if total_shown == 0 {

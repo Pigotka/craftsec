@@ -161,8 +161,13 @@ The host writes a log to `host.log` in `Program Files\craftsec`.
 Host: desktop duplication -> NVENC HEVC (no B-frames, endless GOP, one-frame rate buffer) -> encrypted UDP.
 Client: UDP -> D3D11 video decoder -> shader -> tearing present. Raw frames stay in video memory on both ends.
 
+- `encoder.rs`: a frame is encoded in 8 slices, 4 on slow networks. Each one is sent as soon as it is ready, while the
+  rest is still being encoded, so the time on the network hardly adds to the delay.
+- `gfx.rs`: asks NVIDIA cards to run at full clock while the picture changes. They take our short bursts of work for little
+  load, and would clock down and need longer for every frame. It costs a few watts, and ends after 5 seconds without change.
 - `net.rs`: Noise handshake with the shared key, AES-GCM per packet, selective retransmission of lost fragments.
   The handshake also finds out whether packets of 1400 bytes arrive whole, or only those of 1200, as in some VPNs.
+  Windows gets up to 16 packets with one call and cuts them apart itself, which takes a fraction of the time.
 - `client.rs`: a low-level keyboard hook takes every key while the window has focus. Input events are repeated until the
   host confirms them and replayed exactly once, in order.
 - The mouse cursor is drawn by the client from the host's cursor shape, so it moves without network delay.
@@ -195,6 +200,11 @@ Benchmark without a second PC:
 
     craftsec host --bind 127.0.0.1:47811 --test 5120x1440@120 --dry-input --stats
     craftsec connect 127.0.0.1:47811 --no-input --windowed 1600x450 --fps 120 --seconds 10 --stats
+
+To see whether a change makes things faster, compare builds with `tools/bench.py`. It runs them in turns through several
+scenes, and also through a simulated cable if you compile `tools/wire.rs`:
+
+    python tools/bench.py 3 6 qhd60,wide60 old.exe new.exe
 
 ## License
 

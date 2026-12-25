@@ -2,3 +2,4 @@
 /dist
 craftsec.key
 dev.local.ps1
+tools/*.exe

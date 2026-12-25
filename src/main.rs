@@ -56,7 +56,7 @@ OPTIONS
 
 FOR TESTING
   craftsec host [--display N] [--bind ADDR:PORT] [--stats]   share only while this window is open
-  host --test WxH@FPS [--text] --dry-input --drop N --fault SECOND; connect --no-input --background --plain-colour --drop N --seconds N --dump FILE.bmp
+  host --test WxH@FPS [--text] --dry-input --drop N --fault SECOND; connect --no-input --background --plain-colour --whole-frames --drop N --seconds N --dump FILE.bmp
   gui [--list FILE] [--background]
 ";
 
@@ -253,6 +253,7 @@ fn run() -> Result<()> {
                 kbps: a.parse::<u32>("--mbps")?.unwrap_or(80).clamp(1, 800) * 1000,
                 detail: !a.flag("--plain-colour"),
                 size: proto::MAX_DGRAM as u16,
+                parts: !a.flag("--whole-frames"),
             };
             let mut o = client::Opts {
                 peer: SocketAddr::from(([0, 0, 0, 0], 0)),

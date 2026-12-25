@@ -8,7 +8,7 @@ use snow::{Builder, HandshakeState, StatelessTransportState};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const NOISE: &str = "Noise_NNpsk0_25519_AESGCM_BLAKE2s";
@@ -68,6 +68,49 @@ fn too_big(r: &std::io::Result<usize>) -> bool {
     r.as_ref().is_err_and(|e| e.raw_os_error() == Some(windows::Win32::Networking::WinSock::WSAEMSGSIZE.0))
 }
 
+/// Packets per call to Windows. More would save little, and keep the first ones
+/// waiting while the last are encrypted.
+const BURST: usize = 16;
+
+const WSAEINVAL: i32 = 10022;
+const WSAENOPROTOOPT: i32 = 10042;
+const WSAEOPNOTSUPP: i32 = 10045;
+
+/// Whether Windows can cut a large buffer into packets (since version 2004).
+static BURSTS: AtomicBool = AtomicBool::new(true);
+
+/// Sends a row of packets of `size` bytes, of which the last may be shorter, with
+/// one call. That is many times cheaper than a call for each.
+fn send_row(sock: &UdpSocket, peer: SocketAddr, row: &[u8], size: usize) -> std::io::Result<usize> {
+    use std::os::windows::io::AsRawSocket;
+    use windows::core::PSTR;
+    use windows::Win32::Networking::WinSock::*;
+    #[repr(C)]
+    struct Control {
+        head: CMSGHDR,
+        size: u32,
+        pad: u32,
+    }
+    let to = socket2::SockAddr::from(peer);
+    let len = std::mem::size_of::<CMSGHDR>() + 4;
+    let head = CMSGHDR { cmsg_len: len, cmsg_level: IPPROTO_UDP.0, cmsg_type: UDP_SEND_MSG_SIZE };
+    let mut control = Control { head, size: size as u32, pad: 0 };
+    let mut data = WSABUF { len: row.len() as u32, buf: PSTR(row.as_ptr() as *mut u8) };
+    let msg = WSAMSG {
+        name: to.as_ptr() as *mut _,
+        namelen: to.len(),
+        lpBuffers: &mut data,
+        dwBufferCount: 1,
+        Control: WSABUF { len: std::mem::size_of::<Control>() as u32, buf: PSTR(&mut control as *mut _ as *mut u8) },
+        dwFlags: 0,
+    };
+    let mut sent = 0;
+    match unsafe { WSASendMsg(SOCKET(sock.as_raw_socket() as usize), &msg, 0, Some(&mut sent), None, None) } {
+        0 => Ok(sent as usize),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
 /// An address at home or in a VPN, as opposed to one on the internet.
 pub fn nearby(ip: IpAddr) -> bool {
     match ip {
@@ -99,6 +142,13 @@ impl Session {
     }
 
     pub fn send(&self, plain: &[u8]) {
+        let mut d = Vec::with_capacity(self.size);
+        self.seal(plain, &mut d);
+        self.post(&d);
+    }
+
+    /// Adds an encrypted packet to a row.
+    fn seal(&self, plain: &[u8], row: &mut Vec<u8>) {
         debug_assert!(plain.len() <= self.room());
         let n = self.nonce.fetch_add(1, Ordering::Relaxed);
         let drop = self.drop_permille.load(Ordering::Relaxed);
@@ -109,12 +159,29 @@ impl Session {
                 return;
             }
         }
-        let mut d = [0u8; MAX_DGRAM];
-        d[0] = P_DATA;
-        d[1..5].copy_from_slice(&self.sid.to_le_bytes());
-        d[5..13].copy_from_slice(&n.to_le_bytes());
-        if let Ok(len) = self.noise.write_message(n, plain, &mut d[OUTER..]) {
-            let d = &d[..OUTER + len];
+        let at = row.len();
+        row.push(P_DATA);
+        row.extend(self.sid.to_le_bytes());
+        row.extend(n.to_le_bytes());
+        row.resize(at + OUTER + plain.len() + TAG, 0);
+        if self.noise.write_message(n, plain, &mut row[at + OUTER..]).is_err() {
+            row.truncate(at);
+        }
+    }
+
+    /// Sends a row of packets; all but the last have the full size.
+    fn post(&self, row: &[u8]) {
+        if row.len() > self.size && BURSTS.load(Ordering::Relaxed) {
+            match send_row(&self.sock, self.peer, row, self.size) {
+                Ok(_) => return,
+                r if too_big(&r) => {}
+                Err(e) if matches!(e.raw_os_error(), Some(WSAEINVAL | WSAENOPROTOOPT | WSAEOPNOTSUPP)) => {
+                    BURSTS.store(false, Ordering::Relaxed)
+                }
+                Err(_) => {}
+            }
+        }
+        for d in row.chunks(self.size) {
             if too_big(&self.sock.send_to(d, self.peer)) {
                 // The way there changed. Better in pieces than not at all.
                 keep_whole(&self.sock, false);
@@ -283,7 +350,7 @@ pub fn probe(peer: SocketAddr, key: &Key, older: bool) -> Result<Answer> {
     let any = if peer.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
     let sock = UdpSocket::bind(any)?;
     sock.set_read_timeout(Some(std::time::Duration::from_millis(100)))?;
-    let mut d = Dialing::new(peer, key, Hello { fps: 60, kbps: 1000, detail: false, size: 0 })?;
+    let mut d = Dialing::new(peer, key, Hello { fps: 60, kbps: 1000, detail: false, size: 0, parts: false })?;
     let mut buf = [0u8; 2048];
     let hello = d.msg.clone();
     d.msg[0] = P_PROBE;
@@ -359,7 +426,27 @@ struct Sent {
     id: u32,
     kind: u8,
     ts: u64,
+    body: Mutex<Body>,
+}
+
+/// A message, perhaps still growing.
+struct Body {
     data: Vec<u8>,
+    done: bool,
+}
+
+impl Body {
+    /// Fragments that can be sent. The last one has to say how many there are,
+    /// so what could be the last one waits until that is known.
+    fn ready(&self, pay: usize) -> usize {
+        if self.done { self.data.len().div_ceil(pay).max(1) } else { self.data.len().saturating_sub(1) / pay }
+    }
+}
+
+/// A message that is sent while it is being made.
+pub struct Growing {
+    m: Arc<Sent>,
+    sent: usize,
 }
 
 struct TxState {
@@ -375,10 +462,6 @@ pub struct StreamTx {
 }
 
 const HISTORY: usize = 128;
-
-fn frag_count(len: usize, pay: usize) -> usize {
-    len.div_ceil(pay).max(1)
-}
 
 impl StreamTx {
     pub fn new(session: Arc<Session>) -> Self {
@@ -399,33 +482,59 @@ impl StreamTx {
     }
 
     pub fn send(&self, kind: u8, ts: u64, data: Vec<u8>) {
-        let m = {
-            let mut st = self.st.lock().unwrap();
-            let m = Arc::new(Sent { id: st.next_id, kind, ts, data });
-            st.next_id += 1;
-            st.history.push_back(m.clone());
-            if st.history.len() > HISTORY {
-                st.history.pop_front();
-            }
-            m
-        };
-        for i in 0..frag_count(m.data.len(), self.pay()) {
-            self.send_frag(&m, i);
-        }
+        let mut g = self.begin(kind, ts);
+        self.grow(&mut g, &data, true);
     }
 
-    fn send_frag(&self, m: &Sent, i: usize) {
+    /// Starts a message; `grow` sends it. Only for clients that know how.
+    pub fn begin(&self, kind: u8, ts: u64) -> Growing {
+        let mut st = self.st.lock().unwrap();
+        let m = Arc::new(Sent { id: st.next_id, kind, ts, body: Mutex::new(Body { data: vec![], done: false }) });
+        st.next_id += 1;
+        st.history.push_back(m.clone());
+        if st.history.len() > HISTORY {
+            st.history.pop_front();
+        }
+        Growing { m, sent: 0 }
+    }
+
+    /// Adds to a message and sends what is ready; `done` ends it.
+    pub fn grow(&self, g: &mut Growing, more: &[u8], done: bool) {
+        let mut b = g.m.body.lock().unwrap();
+        b.data.extend_from_slice(more);
+        b.done = done;
+        let ready = b.ready(self.pay());
+        self.send_frags(&g.m, &b, g.sent..ready);
+        g.sent = ready;
+    }
+
+    /// Sends these fragments, given in ascending order.
+    fn send_frags(&self, m: &Sent, b: &Body, which: impl Iterator<Item = usize>) {
+        let mut row = Vec::with_capacity(BURST * self.session.size);
+        for i in which {
+            self.seal_frag(m, b, i, &mut row);
+            // Only the last packet of a row may be short.
+            if row.len() >= BURST * self.session.size || row.len() % self.session.size != 0 {
+                self.session.post(&row);
+                row.clear();
+            }
+        }
+        self.session.post(&row);
+    }
+
+    fn seal_frag(&self, m: &Sent, b: &Body, i: usize, row: &mut Vec<u8>) {
         let pay = self.pay();
-        let part = &m.data[i * pay..m.data.len().min((i + 1) * pay)];
+        let part = &b.data[i * pay..b.data.len().min((i + 1) * pay)];
+        let count = if b.done { b.ready(pay) } else { 0 };
         let mut p = [0u8; MAX_PLAIN];
         p[0] = T_FRAG;
         p[1..5].copy_from_slice(&m.id.to_le_bytes());
         p[5..7].copy_from_slice(&(i as u16).to_le_bytes());
-        p[7..9].copy_from_slice(&(frag_count(m.data.len(), pay) as u16).to_le_bytes());
+        p[7..9].copy_from_slice(&(count as u16).to_le_bytes());
         p[9] = m.kind;
         p[10..18].copy_from_slice(&m.ts.to_le_bytes());
         p[FRAG_HDR..FRAG_HDR + part.len()].copy_from_slice(part);
-        self.session.send(&p[..FRAG_HDR + part.len()]);
+        self.session.seal(&p[..FRAG_HDR + part.len()], row);
     }
 
     /// Handles a NACK body. Returns false if the message is no longer kept.
@@ -439,18 +548,14 @@ impl StreamTx {
             st.history.iter().find(|m| m.id == id).cloned()
         };
         let Some(m) = m else { return false };
-        let total = frag_count(m.data.len(), self.pay());
+        let b = m.body.lock().unwrap();
+        let total = b.ready(self.pay());
         if n == 0 {
-            (0..total).for_each(|i| self.send_frag(&m, i));
+            self.send_frags(&m, &b, 0..total);
             self.resent.fetch_add(total as u64, Ordering::Relaxed);
         } else {
-            for k in 0..n as usize {
-                match u16_at(body, 7 + k * 2) {
-                    Some(i) if (i as usize) < total => self.send_frag(&m, i as usize),
-                    _ => break,
-                }
-                self.resent.fetch_add(1, Ordering::Relaxed);
-            }
+            let which = (0..n as usize).map_while(|k| u16_at(body, 7 + k * 2)).map(usize::from).take_while(|i| *i < total);
+            self.send_frags(&m, &b, which.inspect(|_| _ = self.resent.fetch_add(1, Ordering::Relaxed)));
         }
         true
     }
@@ -467,6 +572,7 @@ pub struct Message {
 struct Partial {
     kind: u8,
     ts: u64,
+    /// 0 as long as it is not known.
     count: usize,
     got: Vec<bool>,
     have: usize,
@@ -475,6 +581,12 @@ struct Partial {
     len: usize,
     last_rx: u64,
     last_nack: u64,
+}
+
+impl Partial {
+    fn whole(&self) -> bool {
+        self.count > 0 && self.have == self.count
+    }
 }
 
 /// Puts fragments back together and hands messages out in order.
@@ -521,7 +633,7 @@ impl StreamRx {
     fn insert(&mut self, b: &[u8], now: u64) -> Option<()> {
         let (id, i, count) = (u32_at(b, 1)?, u16_at(b, 5)? as usize, u16_at(b, 7)? as usize);
         let (kind, ts, pay, full) = (*b.get(9)?, u64_at(b, 10)?, &b[FRAG_HDR..], self.pay);
-        if id < self.next || i >= count || id > self.next.saturating_add(100_000) {
+        if id < self.next || (count > 0 && i >= count) || id > self.next.saturating_add(100_000) {
             return None;
         }
         self.note_last(id);
@@ -529,24 +641,40 @@ impl StreamRx {
         let p = self.parts.entry(id).or_insert_with(|| Partial {
             kind,
             ts,
-            count,
-            got: vec![false; count],
+            count: 0,
+            got: vec![],
             have: 0,
             top: 0,
-            data: vec![0; count * full],
+            data: vec![],
             len: 0,
             last_rx: now,
             last_nack: 0,
         });
-        if p.count != count || p.got[i] || pay.len() > full || (i + 1 < count && pay.len() != full) {
+        let last = i + 1 == count;
+        if pay.len() > full || (!last && pay.len() != full) || p.got.get(i) == Some(&true) {
             return None;
+        }
+        // The first one that knows the count settles it.
+        if count > 0 && p.count != count {
+            if p.count > 0 || p.got.len() > count {
+                return None;
+            }
+            p.count = count;
+        }
+        let room = p.count.max(i + 1);
+        if (p.count > 0 && i >= p.count) || (count == 0 && i + 1 == p.count) {
+            return None;
+        }
+        if p.got.len() < room {
+            p.got.resize(room, false);
+            p.data.resize(room * full, 0);
         }
         p.got[i] = true;
         p.have += 1;
         p.top = p.top.max(i);
         p.last_rx = now;
         p.data[i * full..i * full + pay.len()].copy_from_slice(pay);
-        if i + 1 == count {
+        if last {
             p.len = i * full + pay.len();
         }
         Some(())
@@ -557,7 +685,7 @@ impl StreamRx {
             let key = self
                 .parts
                 .iter()
-                .find(|(_, p)| p.kind == K_VIDEO_KEY && p.have == p.count)
+                .find(|(_, p)| p.kind == K_VIDEO_KEY && p.whole())
                 .map(|(id, _)| *id);
             let Some(id) = key else { return vec![] };
             self.need_key = false;
@@ -566,7 +694,7 @@ impl StreamRx {
             self.absent_nack = self.absent_nack.split_off(&id);
         }
         let mut out = vec![];
-        while self.parts.get(&self.next).is_some_and(|p| p.have == p.count) {
+        while self.parts.get(&self.next).is_some_and(Partial::whole) {
             let mut p = self.parts.remove(&self.next).unwrap();
             p.data.truncate(p.len);
             out.push(Message { kind: p.kind, ts: p.ts, data: p.data });
@@ -604,13 +732,18 @@ impl StreamRx {
         for id in self.next..end.min(self.next.saturating_add(64)) {
             let mut missing: Vec<u16> = vec![];
             if let Some(p) = self.parts.get_mut(&id) {
-                if p.have == p.count || now.saturating_sub(p.last_nack) < again {
+                if p.whole() || now.saturating_sub(p.last_nack) < again {
                     continue;
                 }
                 // The tail may simply still be on its way.
-                let tail_late = id + 1 < end || now.saturating_sub(p.last_rx) > rtt.max(3_000);
-                let upto = if tail_late { p.count } else { p.top };
-                missing.extend((0..upto).filter(|&i| !p.got[i]).map(|i| i as u16));
+                let quiet = now.saturating_sub(p.last_rx) > rtt.max(3_000);
+                let upto = match p.count {
+                    // Nobody knows how much is missing; the host skips what does not exist.
+                    0 if quiet => p.top + 1 + 64,
+                    n if n > 0 && (quiet || id + 1 < end) => n,
+                    _ => p.top,
+                };
+                missing.extend((0..upto).filter(|&i| p.got.get(i) != Some(&true)).map(|i| i as u16));
                 if missing.is_empty() {
                     continue;
                 }
@@ -706,7 +839,7 @@ pub mod tests {
             b2.send_to(&reply, from).unwrap();
             s
         });
-        let c = connect(a.clone(), addr, &key, Hello { fps: 144, kbps: 50_000, detail: true, size: MAX_DGRAM as u16 }).unwrap();
+        let c = connect(a.clone(), addr, &key, Hello { fps: 144, kbps: 50_000, detail: true, size: MAX_DGRAM as u16, parts: true }).unwrap();
         (Arc::new(c), Arc::new(t.join().unwrap()), a, b)
     }
 
@@ -733,9 +866,48 @@ pub mod tests {
         let mut hs = Builder::new(NOISE.parse().unwrap()).psk(0, &[1; 32]).unwrap().build_initiator().unwrap();
         let mut m = vec![P_HELLO, 0, 0, 0, 0];
         let mut o = [0u8; 256];
-        let n = hs.write_message(&Hello { fps: 60, kbps: 9000, detail: false, size: 0 }.encode(), &mut o).unwrap();
+        let n = hs.write_message(&Hello { fps: 60, kbps: 9000, detail: false, size: 0, parts: false }.encode(), &mut o).unwrap();
         m.extend(&o[..n]);
         assert!(accept(&a, "127.0.0.1:9".parse().unwrap(), &[2; 32], &m).is_err());
+    }
+
+    #[test]
+    fn parts_arrive_before_the_message_ends() {
+        let (c, h, a, _b) = pair();
+        let (tx, mut rx, mut w) = (StreamTx::new(h.clone()), StreamRx::new(&c), ReplayWindow::new());
+        let (mut buf, mut out) = ([0u8; 2048], [0u8; 2048]);
+        let pay = h.room() - FRAG_HDR;
+        a.set_read_timeout(Some(std::time::Duration::from_millis(100))).unwrap();
+        let mut take = |rx: &mut StreamRx, skip: usize| {
+            let (mut n, mut got) = (0, vec![]);
+            while let Ok((len, _)) = a.recv_from(&mut buf) {
+                let l = c.open(&buf[..len], &mut out, &mut w).unwrap();
+                n += 1;
+                if n > skip {
+                    got.extend(rx.push(&out[..l], 1000));
+                }
+            }
+            (n, got)
+        };
+        let mut g = tx.begin(K_VIDEO_KEY, 5);
+        tx.grow(&mut g, &vec![1; pay * 3], false);
+        // The third could be the last one, so it waits. The first gets lost.
+        assert_eq!(take(&mut rx, 1).0, 2);
+        rx.note_last(tx.last_id().unwrap());
+        let ask = |rx: &mut StreamRx, now: u64| rx.tick(now, 500).into_iter().filter(|p| p[0] == T_NACK).collect::<Vec<_>>();
+        let hole = ask(&mut rx, 10_000);
+        assert_eq!(u16_at(&hole[0], 7), Some(0));
+        assert!(tx.retransmit(&hole[0]));
+        assert_eq!(take(&mut rx, 0).0, 1, "asked for one, or got what is not ready");
+        // The end gets lost as well, and must be asked for without knowing it.
+        tx.grow(&mut g, &[2; 10], true);
+        assert_eq!(take(&mut rx, 2).0, 2);
+        for p in ask(&mut rx, 50_000) {
+            assert!(tx.retransmit(&p));
+        }
+        let (n, got) = take(&mut rx, 0);
+        assert_eq!((n, got.len(), got[0].ts, got[0].data.len()), (2, 1, 5, pay * 3 + 10));
+        assert!(got[0].data[..pay * 3].iter().all(|b| *b == 1) && got[0].data[pay * 3..] == [2; 10]);
     }
 
     /// A host or client from before the packet size was tried out.
@@ -743,7 +915,7 @@ pub mod tests {
     fn older_versions_use_the_usual_size() {
         let a = Arc::new(open_socket("127.0.0.1:0".parse().unwrap()).unwrap());
         let (key, here) = ([7u8; 32], a.local_addr().unwrap());
-        let d = Dialing::new(here, &key, Hello { fps: 60, kbps: 9000, detail: true, size: 0 }).unwrap();
+        let d = Dialing::new(here, &key, Hello { fps: 60, kbps: 9000, detail: true, size: 0, parts: false }).unwrap();
         assert!(d.msg.len() < 100);
         let (h, _, reply) = accept(&a, here, &key, &d.msg).unwrap();
         assert!(reply.len() < 100);
@@ -802,7 +974,15 @@ pub mod tests {
         let msgs: Vec<Vec<u8>> =
             (0..40usize).map(|i| (0..i * 700 + 1).map(|k| (k * 31 + i) as u8).collect()).collect();
         for (i, m) in msgs.iter().enumerate() {
-            tx.send(if i == 0 { K_VIDEO_KEY } else { K_VIDEO }, i as u64, m.clone());
+            let kind = if i == 0 { K_VIDEO_KEY } else { K_VIDEO };
+            if i % 2 == 0 {
+                tx.send(kind, i as u64, m.clone());
+                continue;
+            }
+            // In parts of all sizes; the last one may add nothing.
+            let mut g = tx.begin(kind, i as u64);
+            m.chunks(i * 90 + 1).for_each(|c| tx.grow(&mut g, c, false));
+            tx.grow(&mut g, &[], true);
         }
         a.set_nonblocking(true).unwrap();
         b.set_nonblocking(true).unwrap();
@@ -833,5 +1013,71 @@ pub mod tests {
         assert_eq!(got.len(), msgs.len());
         assert!(got.iter().zip(&msgs).all(|(g, m)| &g.data == m));
         assert!(tx.resent.load(Ordering::Relaxed) > 0);
+    }
+
+    /// Measures; run it alone, in a release build, with --nocapture.
+    #[test]
+    #[ignore]
+    fn speed_of_sending() {
+        let (c, h, a, _b) = pair();
+        let mut d = [0u8; 2048];
+        let clock = crate::gfx::now_us;
+        let t = clock();
+        for n in 0..100_000u64 {
+            h.noise.write_message(n, &[7; 1371], &mut d).unwrap();
+        }
+        println!("encrypt {:.2} us a packet", (clock() - t) as f64 / 1e5);
+        let len = h.noise.write_message(1, &[7; 1371], &mut d).unwrap();
+        let mut o = [0u8; 2048];
+        let t = clock();
+        for _ in 0..100_000u64 {
+            c.noise.read_message(1, &d[..len], &mut o).unwrap();
+        }
+        println!("decrypt {:.2} us a packet", (clock() - t) as f64 / 1e5);
+        let x = open_socket("0.0.0.0:0".parse().unwrap()).unwrap();
+        let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (to, row) = (sink.local_addr().unwrap(), vec![5u8; MAX_DGRAM * BURST]);
+        let middle = |f: &dyn Fn()| {
+            let mut all: Vec<u64> = (0..99)
+                .map(|_| {
+                    let t = clock();
+                    f();
+                    clock() - t
+                })
+                .collect();
+            all.sort();
+            all[49]
+        };
+        let one = middle(&|| row.chunks(MAX_DGRAM).for_each(|d| _ = x.send_to(d, to)));
+        let many = middle(&|| _ = send_row(&x, to, &row, MAX_DGRAM).unwrap());
+        println!("{BURST} packets one by one {one} us, in a row {many} us");
+        let done = Arc::new(AtomicU64::new(0));
+        let (d2, c2) = (done.clone(), c.clone());
+        std::thread::spawn(move || {
+            let (mut rx, mut w, mut b, mut o) = (StreamRx::new(&c2), ReplayWindow::new(), [0u8; 2048], [0u8; 2048]);
+            loop {
+                let (n, _) = a.recv_from(&mut b).unwrap();
+                if let Some(l) = c2.open(&b[..n], &mut o, &mut w) {
+                    if !rx.push(&o[..l], 0).is_empty() {
+                        d2.store(clock(), Ordering::Release);
+                    }
+                }
+            }
+        });
+        let tx = StreamTx::new(h);
+        let (mut sent, mut got) = (vec![], vec![]);
+        for _ in 0..300 {
+            let data = vec![9u8; 160_000];
+            done.store(0, Ordering::Relaxed);
+            let t = clock();
+            tx.send(K_VIDEO_KEY, 0, data);
+            sent.push(clock() - t);
+            while done.load(Ordering::Acquire) == 0 && clock() - t < 50_000 {}
+            got.push(done.load(Ordering::Acquire).saturating_sub(t));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        sent.sort();
+        got.sort();
+        println!("160 kB: sent after {} us, all there after {} us (median)", sent[150], got[150]);
     }
 }

@@ -347,9 +347,9 @@ fn stream(o: &Opts, sh: &Arc<Shared>) -> Result<()> {
     let (w, h) = src.size();
     *sh.rect.lock().unwrap() = src.rect();
     let fps = sh.hello.fps as u32;
-    let enc = Encoder::new(src.gpu(), w, h, fps, video_share(&sh.hello, sh.hello.kbps), INPUTS, OUTPUTS)?;
+    let enc = Encoder::new(src.gpu(), w, h, fps, video_share(&sh.hello, sh.hello.kbps), INPUTS, OUTPUTS, sh.hello.parts)?;
     // Without it the picture is as good as ordinary video.
-    let detail = sh.hello.detail.then(|| Encoder::new(src.gpu(), w, h, DETAIL_FPS, sh.hello.kbps / DETAIL_SHARE, DETAILS, DETAILS));
+    let detail = sh.hello.detail.then(|| Encoder::new(src.gpu(), w, h, DETAIL_FPS, sh.hello.kbps / DETAIL_SHARE, DETAILS, DETAILS, false));
     let detail = detail.and_then(|d| d.map_err(|e| println!("No full colour: {e:#}")).ok());
     println!("Capturing the screen at {w}x{h}.");
 
@@ -480,6 +480,7 @@ fn capture_loop(
         Ok(())
     };
     let mut pace = Pace::new(fps);
+    let mut clock = FullClock::new(&gpu);
     let (mut cur, mut last) = (0usize, None::<usize>);
     let (mut fresh, mut ts, mut refine) = (false, 0u64, 0u32);
     let (mut key_at, mut kbps) = (0u64, sh.hello.kbps);
@@ -507,6 +508,7 @@ fn capture_loop(
             Grab::Lost => return Ok(()),
         }
         let now = now_us();
+        clock.update(now, false);
         if let (false, Some(why)) = (drawn, src.why_silent()) {
             if now - nudged > 500_000 {
                 nudged = now;
@@ -568,6 +570,7 @@ fn capture_loop(
             // One more input than outputs, plus `last`: there is always a free one.
             cur = (0..INPUTS).find(|i| Some(*i) != last && !busy[*i].load(Acquire)).unwrap_or(cur);
             add_detail(&mut plan, last, false)?;
+            clock.update(submitted, true);
         } else {
             refine = refine.saturating_sub(1);
         }
@@ -583,18 +586,26 @@ fn collect(
     let (mut n, mut bytes, mut t_enc, mut t_send, mut since) = (0u64, 0u64, 0u64, 0u64, now_us());
     for j in jobs {
         if let (true, Some(d)) = (j.detail, detail) {
-            let data = d.finish(j.out, j.mapped).context("encoding colours")?;
+            let mut data = vec![];
+            d.finish(j.out, j.mapped, |p, _| data.extend_from_slice(p)).context("encoding colours")?;
             let _ = spare.send(j.out);
             bytes += data.len() as u64;
             sh.tx.send(if j.key { K_DETAIL_KEY } else { K_DETAIL }, j.ts, data);
             continue;
         }
-        let data = enc.finish(j.out, j.mapped).context("encoding")?;
-        let done = now_us();
+        // What is ready goes out while the rest is still being encoded.
+        let mut m = sh.tx.begin(if j.key { K_VIDEO_KEY } else { K_VIDEO }, j.ts);
+        let mut done = 0;
+        enc.finish(j.out, j.mapped, |p, last| {
+            if last {
+                done = now_us();
+            }
+            bytes += p.len() as u64;
+            sh.tx.grow(&mut m, p, last);
+        })
+        .context("encoding")?;
         busy[j.input].store(false, Release);
         let _ = free.send(j.out);
-        bytes += data.len() as u64;
-        sh.tx.send(if j.key { K_VIDEO_KEY } else { K_VIDEO }, j.ts, data);
         if j.key {
             // The client discards everything before a key frame.
             sh.want_cursor.store(true, Relaxed);
