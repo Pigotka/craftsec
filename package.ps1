@@ -30,6 +30,9 @@ try {
     if (Test-Path target\package) { Remove-Item -Recurse -Force target\package }
     New-Item -ItemType Directory -Force $dir | Out-Null
     Copy-Item target\release\craftsec.exe, README.md, LICENSE $dir
+    # The pictures in README.md.
+    New-Item -ItemType Directory "$dir\docs" | Out-Null
+    Copy-Item docs\*.svg, docs\*.png "$dir\docs" -Exclude social.png
     Copy-Item "$(rustc --print sysroot)\share\doc\rust\COPYRIGHT-library.html" "$dir\RUST-LICENSES.html"
     [IO.File]::WriteAllText("$PSScriptRoot\$dir\THIRD-PARTY-LICENSES.txt", $text.ToString())
     Compress-Archive $dir "target\package\$name.zip"

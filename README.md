@@ -1,4 +1,23 @@
-# craftsec
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+    <img src="docs/logo-light.svg" alt="craftsec" width="420">
+  </picture>
+</h1>
+
+<p align="center">
+  Fast, encrypted remote desktop for your own Windows PCs
+</p>
+
+<p align="center">
+  <a href="https://github.com/Pigotka/craftsec/releases/latest"><img src="https://img.shields.io/github/v/release/Pigotka/craftsec?color=1F6BE8" alt="Latest release"></a>
+  <a href="https://github.com/Pigotka/craftsec/actions/workflows/release.yml"><img src="https://github.com/Pigotka/craftsec/actions/workflows/release.yml/badge.svg?branch=main" alt="Build and tests"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1F6BE8" alt="MIT licence"></a>
+</p>
+
+<p align="center">
+  <img src="docs/window.png" alt="The craftsec window: a list of PCs with their state on the left, settings of the chosen PC and the Connect button on the right" width="689">
+</p>
 
 Control another Windows PC on your home network as if you sat in front of it. The picture is captured, compressed and
 decoded on the graphics cards, so it stays fast and smooth even at high resolutions and frame rates. Keyboard, mouse, clipboard
@@ -24,6 +43,12 @@ A host without a monitor needs a virtual display driver or a dummy HDMI plug. `c
 3. Copy `craftsec.exe` and `craftsec.key` to every PC. **Everyone with the key can control your PCs, so keep it private.**
 4. On the host, in a terminal opened as administrator in that folder: `.\craftsec install`
 5. On the client, start `craftsec.exe`, type the host's name or IP address, press **Add** and then **Connect**.
+
+As long as there is no key next to the program, its window says so and offers to create one:
+
+<p align="center">
+  <img src="docs/first-start.png" alt="The window at the first start, with an empty list and the Create a key button at the bottom right" width="560">
+</p>
 
 `install` copies the program to `Program Files\craftsec`, runs it as a service and opens UDP port 47800 to the local subnet.
 The host is then shared after every restart, also at the sign-in screen. To update, run `install` again with the new
@@ -54,7 +79,21 @@ Every input and frame also takes as long as data needs between the two places.
 
 ## Your PCs
 
-`craftsec.exe` opens a window with the PCs you control. It asks each one every few seconds how it is:
+`craftsec.exe` opens [the window at the top of this page](docs/window.png):
+
+| Part | What it is for |
+|---|---|
+| Name or IP address, **Add** | put another PC on the list |
+| List on the left | your PCs and the state of each; double-click one to connect |
+| **Remove** | take the chosen PC off the list |
+| **Quality**, **Frame rate limit**, **Data limit** | how much the chosen PC may send, see below |
+| **Full screen** | start in full screen instead of a window |
+| **Play its sound here**, **Share the clipboard** | leave sound or clipboard out by unticking them |
+| **Show diagnostics** | start with the [diagnostics](#diagnostics) panel shown |
+| **Connect** | control the chosen PC; the settings above are remembered for each PC |
+| Last lines | what to do if something is wrong, and whether this PC itself is shared |
+
+The window asks each PC every few seconds how it is:
 
 | State | |
 |---|---|
@@ -64,7 +103,7 @@ Every input and frame also takes as long as data needs between the two places.
 | Not answering | the PC is off, asleep or not shared |
 | Name not found | no PC with this name is on the network; try its IP address |
 
-Each PC remembers how you want to connect to it. **Quality** sets the two limits below it, and you can also mix your own:
+**Quality** sets the two limits below it, and you can also mix your own:
 
 | Quality | Frame rate limit | Data limit |
 |---|---|---|
@@ -131,6 +170,12 @@ To share another display than the first one, use `craftsec install --display N`.
 
 **Ctrl+Alt+Shift+D** shows, once a second, how well the connection runs. Green is good, yellow is worth a look, red is a
 problem, and **Summary** names the most likely cause.
+
+<p align="center">
+  <img src="docs/diagnostics.png" alt="The diagnostics panel with a line for each measured value and a chart of the delay" width="528">
+</p>
+
+The picture shows a test on a single PC, so a real network adds to these times.
 
 | Line | Meaning | If it is yellow or red |
 |---|---|---|
