@@ -18,6 +18,7 @@ try {
         foreach ($f in $files) { [void]$text.AppendLine([IO.File]::ReadAllText($f.FullName).Trim() + "`r`n") }
     }
     & $add 'NVENC bindings from nvidia-video-codec-sdk 0.4.0 (MIT)' @(Get-Item src\nv\LICENSE-nvidia-video-codec-sdk)
+    & $add 'AMD Advanced Media Framework headers 1.5.3 (MIT)' @(Get-Item src\amd\LICENSE-amf)
     foreach ($p in $meta.packages | Sort-Object name, version) {
         if ($p.name -eq 'craftsec' -or $used -notcontains "$($p.name) v$($p.version)") { continue }
         $files = @(Get-ChildItem (Split-Path $p.manifest_path) -File | Where-Object Name -match '^(licen[cs]e|copying|copyright|notice|unlicense)')

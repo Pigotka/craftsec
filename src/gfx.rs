@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 pub const VENDOR_NVIDIA: u32 = 0x10DE;
+pub const VENDOR_AMD: u32 = 0x1002;
 
 pub fn qpc_to_us(t: i64) -> u64 {
     static F: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
@@ -165,13 +166,27 @@ impl Gpu {
         Ok(Gpu { dev: dev.unwrap(), ctx: ctx.unwrap() })
     }
 
+    #[cfg(test)]
     pub fn nvidia() -> Result<Gpu> {
-        for (a, d) in adapters()? {
-            if d.VendorId == VENDOR_NVIDIA {
-                return Gpu::new(&a);
-            }
-        }
-        bail!("no NVIDIA GPU found")
+        Gpu::of(VENDOR_NVIDIA)?.context("no NVIDIA GPU found")
+    }
+
+    /// The card for a host without a display of its own (tests): one from
+    /// NVIDIA, or else one from AMD.
+    pub fn for_hosting() -> Result<Gpu> {
+        Ok(match Gpu::of(VENDOR_NVIDIA)? {
+            Some(g) => g,
+            None => Gpu::of(VENDOR_AMD)?.context("no NVIDIA or AMD GPU found")?,
+        })
+    }
+
+    fn of(vendor: u32) -> Result<Option<Gpu>> {
+        adapters()?.iter().find(|(_, d)| d.VendorId == vendor).map(|(a, _)| Gpu::new(a)).transpose()
+    }
+
+    /// Who made the card.
+    pub fn vendor(&self) -> Option<u32> {
+        unsafe { self.dev.cast::<IDXGIDevice>().ok()?.GetAdapter().ok()?.GetDesc().ok().map(|d| d.VendorId) }
     }
 
     /// First real GPU, in the order Windows prefers them.

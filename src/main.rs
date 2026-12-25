@@ -1,6 +1,8 @@
+mod amd;
 mod capture;
 mod client;
 mod clip;
+mod codec;
 mod colour;
 mod decoder;
 mod diag;

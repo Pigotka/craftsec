@@ -2,9 +2,10 @@
 
 use crate::capture::*;
 use crate::clip;
+use crate::codec::{Encoder, Held};
 use crate::colour::{self, Split};
 use crate::diag::{cpu_times, HostTotals};
-use crate::encoder::*;
+use crate::encoder::{INPUTS, OUTPUTS};
 use crate::gfx::*;
 use crate::input::*;
 use crate::net::*;
@@ -327,7 +328,7 @@ fn start(o: &Opts, session: Session, hello: Hello) -> Active {
 struct Job {
     out: usize,
     input: usize,
-    mapped: Mapped,
+    mapped: Held,
     key: bool,
     ts: u64,
     submitted: u64,
@@ -464,8 +465,8 @@ fn capture_loop(
         shots.push(t);
         views.push(v.context("view of the screen")?);
     }
-    let video = enc.inputs.iter().map(|t| colour::targets(&gpu, t)).collect::<Result<Vec<_>>>()?;
-    let planes = detail.map(|d| d.inputs.iter().map(|t| colour::targets(&gpu, t)).collect::<Result<Vec<_>>>()).transpose()?;
+    let video = enc.inputs().iter().map(|t| colour::targets(&gpu, t)).collect::<Result<Vec<_>>>()?;
+    let planes = detail.map(|d| d.inputs().iter().map(|t| colour::targets(&gpu, t)).collect::<Result<Vec<_>>>()).transpose()?;
     let mut plan = DetailPlan::new(fps);
     let add_detail = |plan: &mut DetailPlan, last: Option<usize>, sharp: bool| -> Result<()> {
         let (Some(d), Some(planes), Some(l), now) = (detail, &planes, last, now_us()) else { return Ok(()) };

@@ -27,13 +27,22 @@ and sound are included, and everything is encrypted. One small program works on 
 
 | | |
 |---|---|
-| **Host**, the PC you control | 64-bit Windows 10 or newer, an NVIDIA graphics card with driver 531 or newer, and an active display |
+| **Host**, the PC you control | 64-bit Windows 10 or newer, an active display, and an NVIDIA graphics card with driver 531 or newer; AMD is [experimental](#hosts-with-an-amd-card) |
 | **Client**, the PC you sit at | 64-bit Windows 10 or newer and a graphics card that decodes HEVC, as most do |
 | Network | best the same local network, by cable; Wi-Fi, a [VPN or the internet](#from-another-network) work with less quality |
 
 So far it has been tested on Windows 10 hosts only.
 
 A host without a monitor needs a virtual display driver or a dummy HDMI plug. `craftsec displays` lists what can be captured.
+
+### Hosts with an AMD card
+
+The host uses the card that its display is connected to. With NVIDIA nothing else is ever used. With AMD there is an encoder
+of its own. It needs the full driver from AMD and a card that compresses HEVC, as most since 2016 do, but not the RX 6400 and
+6500 XT.
+
+Version 0.5.0 does not have it yet. **It has never run on a real AMD card**, only against an imitation of AMD's library. If you try it, please
+[report](https://github.com/Pigotka/craftsec/issues) how it went, with the end of `host.log`.
 
 ## Set up
 
@@ -195,7 +204,7 @@ The chart shows the delay of the latest frames. Few or no frames per second are 
 |---|---|
 | Coloured text looks smeared | Use version 0.3.1 or newer on both PCs. For the sharpest text, use full screen on a monitor with the host's resolution, so that nothing is scaled. |
 | "No answer" when connecting | Run `craftsec status` on the host to see if it is shared. Both PCs need the same `craftsec.key`. From outside its local network, see [From another network](#from-another-network). |
-| "No picture to send" | The host needs an active display on its NVIDIA card. Close any Remote Desktop session to it. |
+| "No picture to send" | The host needs an active display on its NVIDIA or AMD card. Close any Remote Desktop session to it. |
 | No sound | The host needs an active sound output, even if nothing is plugged into it. |
 | Clipboard, sound or host details are missing | Use the same version on both PCs. |
 
@@ -203,11 +212,13 @@ The host writes a log to `host.log` in `Program Files\craftsec`.
 
 ## How it works
 
-Host: desktop duplication -> NVENC HEVC (no B-frames, endless GOP, one-frame rate buffer) -> encrypted UDP.
+Host: desktop duplication -> NVENC HEVC, or AMF on AMD cards (no B-frames, endless GOP, one-frame rate buffer) -> encrypted UDP.
 Client: UDP -> D3D11 video decoder -> shader -> tearing present. Raw frames stay in video memory on both ends.
 
 - `encoder.rs`: a frame is encoded in 8 slices, 4 on slow networks. Each one is sent as soon as it is ready, while the
   rest is still being encoded, so the time on the network hardly adds to the delay.
+- `amd`: the encoder for AMD cards. `codec.rs` picks one of the two when a client connects. On AMD, a frame is sent once it
+  is complete.
 - `gfx.rs`: asks NVIDIA cards to run at full clock while the picture changes. They take our short bursts of work for little
   load, and would clock down and need longer for every frame. It costs a few watts, and ends after 5 seconds without change.
 - `net.rs`: Noise handshake with the shared key, AES-GCM per packet, selective retransmission of lost fragments.
@@ -229,7 +240,7 @@ Client: UDP -> D3D11 video decoder -> shader -> tearing present. Raw frames stay
   unevenly, and plays minimally faster or slower to match the host's clock.
 - `service.rs`: keeps a SYSTEM host in the session that owns the screen; the client reconnects when that changes.
 
-Not there yet: microphone, copying files, AMD/Intel hosts, HDR, several monitors at once.
+Not there yet: microphone, copying files, Intel hosts, HDR, several monitors at once.
 
 ## Develop
 
@@ -254,4 +265,5 @@ scenes, and also through a simulated cable if you compile `tools/wire.rs`:
 ## License
 
 [MIT](LICENSE). The NVENC bindings in `src/nv` come from the `nvidia-video-codec-sdk` crate, also MIT, with
-[their own notice](src/nv/LICENSE-nvidia-video-codec-sdk).
+[their own notice](src/nv/LICENSE-nvidia-video-codec-sdk). `src/amd/amf.rs` was written after AMD's AMF headers, also
+[MIT](src/amd/LICENSE-amf).

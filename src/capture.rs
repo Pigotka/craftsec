@@ -130,8 +130,8 @@ impl Desktop {
         let o = all.into_iter().nth(index).ok_or_else(|| {
             anyhow!("display {index} not found ({n} active): a PC without a monitor needs a virtual display")
         })?;
-        if o.vendor != VENDOR_NVIDIA {
-            bail!("display {} is driven by \"{}\", not an NVIDIA GPU", o.name, o.adapter_name);
+        if o.vendor != VENDOR_NVIDIA && o.vendor != VENDOR_AMD {
+            bail!("display {} is driven by \"{}\", not an NVIDIA or AMD GPU", o.name, o.adapter_name);
         }
         let (gpu, cap) = (Gpu::new(&o.adapter)?, Gpu::new(&o.adapter)?);
         let dup = unsafe { o.output.DuplicateOutput(&cap.dev) }.map_err(|e| {
@@ -221,7 +221,7 @@ pub const PATCH: u32 = 64;
 
 impl TestPattern {
     pub fn new(w: u32, h: u32, fps: u32, text: bool) -> Result<Self> {
-        let gpu = Gpu::nvidia()?;
+        let gpu = Gpu::for_hosting()?;
         let ctx1 = gpu.ctx.cast()?;
         // Lines of random 2x2 dots with gaps, twice as wide so it can scroll.
         let seed = 0x2545F491u32;
