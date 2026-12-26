@@ -155,7 +155,10 @@ impl Second {
     /// The network does not take what the user allows, and the picture needs it.
     fn slowed(&self) -> bool {
         let used = self.wire_bytes as f64 * 8e-6 / self.secs.max(0.001);
-        self.now_mbps < self.max_mbps as f64 * 0.9 && used > self.now_mbps * 0.6
+        // The host spreads the data over the most frames we take; with fewer of
+        // them it cannot use all of it.
+        let part = (self.shown as f64 / self.secs.max(0.001) / self.max_fps.max(1) as f64).min(1.0);
+        self.now_mbps < self.max_mbps as f64 * 0.9 && used > self.now_mbps * part.max(0.1) * 0.6
     }
 
     fn loss(&self) -> f64 {
@@ -270,8 +273,27 @@ impl Second {
     }
 }
 
-fn worse(a: Grade, b: Grade) -> Grade {
+pub fn worse(a: Grade, b: Grade) -> Grade {
     if a as u8 > b as u8 { a } else { b }
+}
+
+/// The worst of all lines.
+pub fn worst(lines: &[Line]) -> Grade {
+    lines.iter().fold(Plain, |g, l| worse(g, l.2))
+}
+
+/// One frame in the chart.
+#[derive(Clone, Copy, Debug)]
+pub struct Bar {
+    pub ms: f32,
+    /// What the lines said about the second it belongs to, once that is known.
+    pub grade: Grade,
+}
+
+impl Bar {
+    pub fn new(ms: f32) -> Bar {
+        Bar { ms, grade: Plain }
+    }
 }
 
 /// Pixels in BGRA order, as the screen wants them.
@@ -279,9 +301,47 @@ pub struct Image {
     pub w: u32,
     pub h: u32,
     pub px: Vec<u8>,
+    pub chart: Chart,
+}
+
+/// The part of the panel with the bars. The text is drawn once a second, this
+/// with every frame, so it has to be cheap.
+#[derive(Clone, Copy, Debug)]
+pub struct Chart {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    /// Width of one bar, and what the full height stands for.
+    bar: u32,
+    top: f32,
+}
+
+impl Chart {
+    /// One bar per frame, the newest, which `bars` starts with, at the right.
+    pub fn draw<'a>(&self, bars: impl Iterator<Item = &'a Bar>) -> Vec<u8> {
+        let (w, h, bar) = (self.w as usize, self.h as usize, self.bar as usize);
+        let mut px = vec![BACK; w * h];
+        for (i, v) in bars.take(w / bar).enumerate() {
+            let x = w - (i + 1) * bar;
+            let tall = ((v.ms / self.top * h as f32) as i32).clamp(1, h as i32) as usize;
+            let c = colour(worse(delay_grade(v.ms as f64), v.grade));
+            for row in px.chunks_exact_mut(w).skip(h - tall) {
+                row[x..x + bar - (bar > 1) as usize].fill(c);
+            }
+        }
+        px.iter().flat_map(|p| p.to_le_bytes()).collect()
+    }
 }
 
 const BACK: u32 = 0x181818;
+
+/// The longest that the lines get in practice; they set the panel's width.
+const WIDEST: [&str; 3] = [
+    "800.0 Mbit/s, picture held at 720.0 of 800; 100.00 % lost, 88888 sent again",
+    "240 per second, at most 240, full colour sent 10 times, 240 skipped to catch up",
+    "100.0 ms encoding, 100.0 ms sending, processor 100 %",
+];
 
 fn colour(g: Grade) -> u32 {
     match g {
@@ -292,13 +352,14 @@ fn colour(g: Grade) -> u32 {
     }
 }
 
-/// Draws the panel. `chart` holds the delay of recent frames in milliseconds.
-pub fn draw(lines: &[Line], chart: &[f32], dpi: i32) -> Result<Image> {
+/// Draws the panel, apart from the bars. `chart` holds the delay of recent
+/// frames in milliseconds.
+pub fn draw(lines: &[Line], chart: &[Bar], dpi: i32) -> Result<Image> {
     let (font_h, pad) = (dpi / 6, dpi / 8);
     let (row, bars, label_w) = (font_h * 4 / 3, dpi / 2, dpi * 7 / 8);
     let rgb = |c: u32| COLORREF(c >> 16 & 0xFF | c & 0xFF00 | (c & 0xFF) << 16);
     let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
-    let top = chart.iter().fold(20f32, |a, b| a.max(*b));
+    let top = chart.iter().fold(20f32, |a, b| a.max(b.ms));
     let foot = wide(&format!("Delay of the last {} frames; full height is {top:.0} ms", chart.len()));
     unsafe {
         let dc = CreateCompatibleDC(None);
@@ -312,10 +373,8 @@ pub fn draw(lines: &[Line], chart: &[f32], dpi: i32) -> Result<Image> {
             let _ = GetTextExtentPoint32W(dc, s, &mut z);
             z.cx
         };
-        // A steady width, so that the panel does not jump with every number.
-        let need = lines.iter().map(|l| label_w + width(&wide(&l.1))).max().unwrap_or(0).max(width(&foot));
-        let step = dpi / 2;
-        let w = ((need + 2 * pad).max(dpi * 5) + step - 1) / step * step;
+        // The same width whatever the lines say, or the panel would jump.
+        let w = 2 * pad + label_w + WIDEST.iter().map(|s| width(&wide(s))).max().unwrap_or(0);
         let h = 2 * pad + lines.len() as i32 * row + pad / 2 + bars + row;
         let bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -347,20 +406,13 @@ pub fn draw(lines: &[Line], chart: &[f32], dpi: i32) -> Result<Image> {
             let base = h - pad - row;
             text(pad, base, &foot, 0xA8A8A8);
             let _ = GdiFlush();
-            // One bar per frame, the newest at the right edge.
-            let bar = (dpi / 48).max(1);
-            for (i, v) in chart.iter().rev().take(((w - 2 * pad) / bar) as usize).enumerate() {
-                let x = w - pad - (i as i32 + 1) * bar;
-                let tall = ((v / top * bars as f32) as i32).clamp(1, bars);
-                for y in base - tall..base {
-                    let at = (y * w + x) as usize;
-                    px[at..at + (bar - (bar > 1) as i32) as usize].fill(colour(delay_grade(*v as f64)));
-                }
-            }
             let px = px.iter().flat_map(|p| p.to_le_bytes()).collect();
             SelectObject(dc, old);
             let _ = DeleteObject(bmp.into());
-            Image { w: w as u32, h: h as u32, px }
+            let chart = Chart {
+                x: pad as u32, y: (base - bars) as u32, w: (w - 2 * pad) as u32, h: bars as u32, bar: (dpi / 48).max(1) as u32, top,
+            };
+            Image { w: w as u32, h: h as u32, px, chart }
         });
         SelectObject(dc, old_font);
         let _ = DeleteObject(font.into());
@@ -444,12 +496,53 @@ mod tests {
     #[test]
     fn panel_has_text_and_chart() {
         for dpi in [96, 144, 192] {
-            let i = draw(&healthy().lines(), &[10.0, 45.0, 80.0], dpi).unwrap();
+            let i = draw(&healthy().lines(), &[10.0, 45.0, 80.0].map(Bar::new), dpi).unwrap();
             assert_eq!(i.px.len(), (i.w * i.h * 4) as usize);
             let has = |c: u32| i.px.chunks_exact(4).filter(|p| u32::from_le_bytes([p[0], p[1], p[2], 0]) == c).count();
             assert!(has(BACK) > i.px.len() / 8);
-            assert!(has(colour(Good)) > 50 && has(colour(Warn)) > 20 && has(colour(Bad)) > 20);
+            assert!(has(colour(Good)) > 50);
+            // The bars, newest first: a full one at the right, then a lower one.
+            let (c, px) = (i.chart, i.chart.draw([80.0, 45.0, 10.0, 500.0].map(Bar::new).iter()));
+            assert!(c.x + c.w < i.w && c.y + c.h < i.h && px.len() == (c.w * c.h * 4) as usize);
+            let at = |bar: u32, y: u32| u32::from_le_bytes(px[(((y + 1) * c.w - (bar + 1) * c.bar) * 4) as usize..][..4].try_into().unwrap());
+            assert_eq!([at(0, 0), at(1, 0), at(3, 0)], [colour(Bad), BACK, colour(Bad)]);
+            assert_eq!([at(0, c.h - 1), at(1, c.h - 1), at(2, c.h - 1), at(4, c.h - 1)], [colour(Bad), colour(Warn), colour(Good), BACK]);
         }
         assert!(draw(&[], &[], 96).is_ok());
+    }
+
+    #[test]
+    fn a_yellow_line_shows_in_the_chart() {
+        let slow = Second { ping: Some((7.0, 9.0)), ..healthy() };
+        assert_eq!((worst(&healthy().lines()), worst(&slow.lines())), (Good, Warn));
+        let c = draw(&slow.lines(), &[], 96).unwrap().chart;
+        let px = c.draw([Bar { ms: 10.0, grade: worst(&slow.lines()) }].iter());
+        assert_eq!(px[px.len() - 4 * c.bar as usize..][..4], colour(Warn).to_le_bytes());
+    }
+
+    #[test]
+    fn a_picture_held_back_is_reported_at_any_frame_rate() {
+        // 60 of 144 frames, so only 60/144 of what the network is said to take.
+        let s = Second { shown: 60, now_mbps: 9.5, wire_bytes: 400_000, ..healthy() };
+        assert!(find(&s, "Data").0.contains("held at 9.5 of 80"));
+    }
+
+    #[test]
+    fn panel_keeps_its_width() {
+        let busy = HostTotals { clock: 1, pictures: 9, frames: 240, encode_us: 240 * 99_900, send_us: 240 * 99_900, resent: 88_888, idle: 0, cpu: 1 };
+        let worst = Second {
+            shown: 240, skipped: 240, detailed: 10, packets: 1, lost: 99_999, wire_bytes: 100_000_000, max_fps: 240, max_mbps: 800,
+            now_mbps: 719.0, delay: Some((999.9, 999.9)), here: Some((99.9, 99.9)), ping: Some((999.9, 999.9)),
+            input: Some((999.9, 999.9)), sound: Some((999.0, 88_888, 1)), host: Some(busy), cpu: 100.0, window: (5118, 1438), ..healthy()
+        };
+        for dpi in [96, 120, 144, 192] {
+            let w = |s: &Second| draw(&s.lines(), &[Bar::new(10.0); 240], dpi).unwrap().w;
+            assert_eq!(w(&worst), w(&healthy()));
+            assert_eq!(w(&Second::default()), w(&healthy()));
+            // Nothing is cut off: the right margin stays empty.
+            let i = draw(&worst.lines(), &[Bar::new(10.0); 240], dpi).unwrap();
+            let edge = (dpi / 8 - 2) as usize;
+            assert!(i.px.chunks_exact(i.w as usize * 4).all(|r| r[(i.w as usize - edge) * 4..].chunks_exact(4).all(|p| p[..3] == [0x18; 3])));
+        }
     }
 }

@@ -202,7 +202,8 @@ The picture shows a test on a single PC, so a real network adds to these times.
 | Input | time until the host confirms a key or mouse event | usually the network |
 | Sound | sound kept waiting to bridge gaps, and dropouts | usually the network |
 
-The chart shows the delay of the latest frames. Few or no frames per second are normal while nothing moves on the screen.
+The chart shows the delay of the latest frames and moves with every frame. Its bars turn yellow or red for a high delay, and for
+every second in which a line above was yellow or red. Few or no frames per second are normal while nothing moves on the screen.
 
 ## If something does not work
 
@@ -243,6 +244,7 @@ Client: UDP -> D3D11 video decoder -> shader -> tearing present. Raw frames stay
 - `clip.rs`: clipboard transfer in acknowledged chunks beside the video, limited to about 200 Mbit/s, or to half the data
   limit on slow networks.
 - `throttle.rs`: the client watches losses and how long packets queue, and tells the host how much data to send.
+  After a hiccup the rate returns by itself, also while the picture needs little data.
 - `launcher.rs`: the window with your PCs. Its question "could I connect?" does not disturb a running session, and each
   connection it starts is a process of its own.
 - `diag.rs`: the diagnostics panel. It is drawn into the picture, because a window on top would cost a frame of delay.

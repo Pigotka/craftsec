@@ -2,7 +2,7 @@
 
 use crate::clip;
 use crate::decoder::Decoder;
-use crate::diag::{self, cpu_times, HostTotals, Lat, Second};
+use crate::diag::{self, cpu_times, Bar, HostTotals, Lat, Second};
 use crate::gfx::*;
 use crate::host::boost_thread;
 use crate::net::*;
@@ -119,6 +119,7 @@ struct Shared {
     packets_sent: AtomicU64,
     wire_bytes: AtomicU64,
     video_bytes: AtomicU64,
+    video_frames: AtomicU64,
     /// Usual round trip right now, unlike `rtt`, which is the best one; the
     /// shortest since the network was last judged; and when the last one ended.
     trip: AtomicU64,
@@ -309,6 +310,7 @@ pub fn run(o: Opts) -> Result<()> {
         packets_sent: AtomicU64::new(0),
         wire_bytes: AtomicU64::new(0),
         video_bytes: AtomicU64::new(0),
+        video_frames: AtomicU64::new(0),
         trip: AtomicU64::new(1000),
         shortest: AtomicU64::new(u64::MAX),
         pong_at: AtomicU64::new(now_us()),
@@ -386,6 +388,7 @@ pub fn run(o: Opts) -> Result<()> {
                         continue;
                     }
                     for m in got {
+                        a.video_frames.fetch_add((m.kind == K_VIDEO || m.kind == K_VIDEO_KEY) as u64, Relaxed);
                         if tx.send((m, now)).is_err() {
                             return;
                         }
@@ -413,7 +416,7 @@ pub fn run(o: Opts) -> Result<()> {
     let (peer, key, hello) = (o.peer, o.key, o.hello);
     let ticker = std::thread::spawn(move || {
         let (mut n, begun, mut seen) = (0u64, now_us(), false);
-        let mut judge = Judge::new(hello.kbps);
+        let mut judge = Judge::new(&hello);
         while !a.stop.load(Relaxed) {
             let (now, trip) = (now_us(), a.trip.load(Relaxed));
             a.update_live(now);
@@ -440,7 +443,7 @@ pub fn run(o: Opts) -> Result<()> {
                 }
                 drop(d);
                 std::thread::sleep(Duration::from_millis(200));
-                judge = Judge::new(hello.kbps);
+                judge = Judge::new(&hello);
                 continue;
             }
             judge.look(&a, now);
@@ -503,12 +506,13 @@ struct Judge {
     throttle: Throttle,
     at: u64,
     bytes: u64,
+    frames: u64,
     packets: (u64, u64),
 }
 
 impl Judge {
-    fn new(kbps: u32) -> Judge {
-        Judge { throttle: Throttle::new(kbps), at: 0, bytes: 0, packets: (0, 0) }
+    fn new(h: &Hello) -> Judge {
+        Judge { throttle: Throttle::new(h.kbps, h.fps as u32), at: 0, bytes: 0, frames: 0, packets: (0, 0) }
     }
 
     fn look(&mut self, a: &Shared, now: u64) {
@@ -517,9 +521,10 @@ impl Judge {
             return;
         }
         let (bytes, packets) = (a.video_bytes.load(Relaxed), (a.packets.load(Relaxed), a.packets_sent.load(Relaxed)));
+        let frames = a.video_frames.load(Relaxed);
         let rtt = a.shortest.swap(u64::MAX, Relaxed);
         let waited = now.saturating_sub(a.pong_at.load(Relaxed));
-        let old = std::mem::replace(self, Judge { throttle: Throttle::new(1), at: now, bytes, packets });
+        let old = std::mem::replace(self, Judge { throttle: Throttle::new(1, 1), at: now, bytes, frames, packets });
         self.throttle = old.throttle;
         // The first look only takes the readings; so does one after a restart.
         if old.at == 0 || packets.1 < old.packets.1 {
@@ -532,6 +537,7 @@ impl Judge {
             packets: got,
             lost: (packets.1 - old.packets.1).saturating_sub(got),
             bytes: bytes - old.bytes,
+            frames: frames - old.frames,
         };
         a.kbps.store(self.throttle.update(now, &s), Relaxed);
     }
@@ -631,7 +637,7 @@ fn render_loop(
     let (mut since, mut shown, mut bytes, mut total_shown) = (started, 0u64, 0u64, 0u64);
     let (mut arrive, mut glass, mut worst_gap, mut prev) = (Lat::default(), Lat::default(), 0u64, 0u64);
     let (mut here, mut skipped, mut meter) = (Lat::default(), 0u64, Meter::new());
-    let (mut chart, mut panel) = (VecDeque::<f32>::new(), false);
+    let (mut chart, mut panel) = (VecDeque::<Bar>::new(), false);
     // Colour details have a decoder of their own, once there are any.
     let (mut more, mut detailed) = (None::<Decoder>, 0u64);
     let mut lines = vec![diag::Line("", "Measuring...".into(), diag::Grade::Plain)];
@@ -661,6 +667,9 @@ fn render_loop(
             };
             meter.read(a, &mut s);
             lines = s.lines();
+            // A value that turned yellow or red does so for its frames too.
+            let g = diag::worst(&lines);
+            chart.iter_mut().rev().take(shown as usize).for_each(|b| b.grade = diag::worse(b.grade, g));
             if stats {
                 println!(
                     "client: {:5.1} fps  {:6.1} of {:.0} Mbit/s  rtt {:.2} ms  capture-to-arrival {} ms  capture-to-present {} ms (median/p99)  longest gap {:.1} ms  {}",
@@ -684,6 +693,7 @@ fn render_loop(
                 // Never worth losing the connection over.
                 let image = diag::draw(&lines, chart.make_contiguous(), dpi).ok();
                 out.set_panel(image.as_ref())?;
+                out.set_chart(chart.iter().rev());
             } else {
                 out.set_panel(None)?;
             }
@@ -764,6 +774,8 @@ fn render_loop(
             continue;
         }
         let snap = if now_us() > dump_at { dump.take() } else { None };
+        // Up to the previous frame: how long this one takes is not known yet.
+        out.set_chart(chart.iter().rev());
         out.show(&dec, last.unwrap(), snap.as_deref(), stats || panel)?;
         let now = now_us();
         clock.update(now, true);
@@ -780,7 +792,7 @@ fn render_loop(
         if chart.len() == CHART {
             chart.pop_front();
         }
-        chart.push_back(delay as f32);
+        chart.push_back(Bar::new(delay as f32));
         if prev != 0 {
             worst_gap = worst_gap.max(now - prev);
         }

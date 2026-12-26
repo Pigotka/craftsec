@@ -4,7 +4,7 @@
 
 use crate::colour::{self, Join};
 use crate::decoder::Decoder;
-use crate::diag::Image;
+use crate::diag::{Bar, Chart, Image};
 use crate::gfx::*;
 use anyhow::{Context, Result};
 use std::mem::ManuallyDrop;
@@ -97,6 +97,7 @@ pub struct Renderer {
     query: ID3D11Query,
     /// Drawn over the top left corner of every picture.
     panel: Option<(ID3D11Texture2D, u32, u32)>,
+    chart: Option<Chart>,
 }
 
 impl Renderer {
@@ -148,6 +149,7 @@ impl Renderer {
             plain: false,
             query: query.unwrap(),
             panel: None,
+            chart: None,
         })
     }
 
@@ -167,7 +169,7 @@ impl Renderer {
 
     pub fn set_panel(&mut self, i: Option<&Image>) -> Result<()> {
         let Some(i) = i else {
-            self.panel = None;
+            (self.panel, self.chart) = (None, None);
             return Ok(());
         };
         if self.panel.as_ref().is_none_or(|p| (p.1, p.2) != (i.w, i.h)) {
@@ -176,7 +178,16 @@ impl Renderer {
         }
         let t = &self.panel.as_ref().unwrap().0;
         unsafe { self.gpu.ctx.UpdateSubresource(t, 0, None, i.px.as_ptr() as *const _, i.w * 4, 0) };
+        self.chart = Some(i.chart);
         Ok(())
+    }
+
+    /// Draws the bars of the panel, if it is open; the newest frame comes first.
+    pub fn set_chart<'a>(&mut self, bars: impl Iterator<Item = &'a Bar>) {
+        let (Some((t, ..)), Some(c)) = (&self.panel, &self.chart) else { return };
+        let px = c.draw(bars);
+        let part = D3D11_BOX { left: c.x, top: c.y, front: 0, right: c.x + c.w, bottom: c.y + c.h, back: 1 };
+        unsafe { self.gpu.ctx.UpdateSubresource(t, 0, Some(&part), px.as_ptr() as *const _, c.w * 4, 0) };
     }
 
     /// Gets the shaders ready for this picture size. False if they do not work.
