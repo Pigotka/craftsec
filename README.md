@@ -35,6 +35,11 @@ So far it has been tested on Windows 10 hosts only.
 
 A host without a monitor needs a virtual display driver or a dummy HDMI plug. `craftsec displays` lists what can be captured.
 
+A virtual display is only used while no monitor is connected. As soon as there is one, craftsec takes the virtual display off
+the desktop, also during a connection, and shares the monitor instead. Windows brings it back when the last monitor is gone.
+Each time, windows return to where they were with the same monitors, as long as the host has not restarted since. A monitor
+that is switched off or shows another PC may still count as connected; then it is the one that is shared.
+
 ### Hosts with an AMD card
 
 The host uses the card that its display is connected to. With NVIDIA nothing else is ever used. With AMD there is an encoder
@@ -172,7 +177,8 @@ Useful options of `connect`:
 | `--no-clipboard`, `--no-sound` | leave these out |
 | `--diag` | start with diagnostics shown |
 
-To share another display than the first one, use `craftsec install --display N`. For `--allow`, see
+To share another display than the first one, use `craftsec install --display N`. With an N other than 0, craftsec leaves the
+arrangement of displays alone, so a virtual display can stay on next to a monitor. For `--allow`, see
 [From another network](#from-another-network).
 
 ## Diagnostics
@@ -228,6 +234,8 @@ Client: UDP -> D3D11 video decoder -> shader -> tearing present. Raw frames stay
   host confirms them and replayed exactly once, in order.
 - The mouse cursor is drawn by the client from the host's cursor shape, so it moves without network delay.
 - `capture.rs`: capture has its own D3D device, because `AcquireNextFrame` holds the device lock while it waits.
+- `screens.rs`: takes a virtual display off the desktop while a monitor is connected, and puts windows back when the monitors
+  change.
 - `colour.rs`: video has colour at half the resolution, which smears coloured text. A second, small video stream carries what
   is missing. It is sent when the image comes to rest, and five times a second for the resting parts while others move.
 - `clip.rs`: clipboard transfer in acknowledged chunks beside the video, limited to about 200 Mbit/s, or to half the data

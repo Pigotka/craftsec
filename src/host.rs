@@ -120,6 +120,10 @@ pub fn run(o: Opts) -> Result<()> {
     // Lets the loop below notice silent clients while recv blocks.
     let last_rx = Arc::new(AtomicU64::new(0));
     spawn_watchdog(sock.local_addr()?, last_rx.clone());
+    // Whoever picked a display of their own also arranges them.
+    if o.test.is_none() && !o.dry_input && o.display == 0 {
+        std::thread::spawn(crate::screens::watch);
+    }
 
     let mut active: Option<Active> = None;
     let mut pending: Option<Pending> = None;

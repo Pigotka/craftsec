@@ -16,6 +16,7 @@ mod net;
 mod nv;
 mod proto;
 mod render;
+mod screens;
 mod service;
 mod sound;
 mod throttle;
