@@ -41,7 +41,7 @@ The host uses the card that its display is connected to. With NVIDIA nothing els
 of its own. It needs the full driver from AMD and a card that compresses HEVC, as most since 2016 do, but not the RX 6400 and
 6500 XT.
 
-Version 0.5.0 does not have it yet. **It has never run on a real AMD card**, only against an imitation of AMD's library. If you try it, please
+**It has never run on a real AMD card**, only against an imitation of AMD's library. If you try it, please
 [report](https://github.com/Pigotka/craftsec/issues) how it went, with the end of `host.log`.
 
 ## Set up
