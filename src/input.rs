@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use windows::Win32::Foundation::{HANDLE, RECT};
 use windows::Win32::Graphics::Gdi::{DeleteObject, GetBitmapBits, GetObjectW, BITMAP, HBITMAP};
 use windows::Win32::System::StationsAndDesktops::*;
+use windows::Win32::UI::Accessibility::MOUSEKEYS;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -177,6 +178,46 @@ impl Injector {
     }
 }
 
+/// Without a mouse Windows hides the cursor and gives it no shape, so the client
+/// would have none to draw. Mouse Keys, which move the cursor with the numeric
+/// keypad, count as a mouse. On only while needed, and never saved.
+#[derive(Default)]
+pub struct MouseStandIn {
+    on: bool,
+}
+
+impl MouseStandIn {
+    /// Call now and then: the mouse may be unplugged at any time.
+    pub fn check(&mut self) {
+        if unsafe { GetSystemMetrics(SM_MOUSEPRESENT) } == 0 && mouse_keys(true) && !self.on {
+            self.on = true;
+            println!("No mouse is plugged in. Mouse Keys are on for now, so that Windows shows its cursor.");
+        }
+    }
+}
+
+impl Drop for MouseStandIn {
+    fn drop(&mut self) {
+        if self.on {
+            mouse_keys(false);
+        }
+    }
+}
+
+fn mouse_keys(on: bool) -> bool {
+    let size = std::mem::size_of::<MOUSEKEYS>() as u32;
+    let mut k = MOUSEKEYS { cbSize: size, ..Default::default() };
+    let p = Some(&mut k as *mut _ as *mut _);
+    let keep = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+    unsafe {
+        if SystemParametersInfoW(SPI_GETMOUSEKEYS, size, p, keep).is_err() {
+            return false;
+        }
+        k.dwFlags = if on { k.dwFlags | MKF_MOUSEKEYSON } else { k.dwFlags & !MKF_MOUSEKEYSON };
+        SystemParametersInfoW(SPI_SETMOUSEKEYS, size, Some(&mut k as *mut _ as *mut _), keep).is_ok()
+    }
+}
+
 /// Cursor message: visible, has-shape, hot x, hot y, width, height, colour
 /// flag, then the 1-bit mask and (for colour cursors) BGRA pixels.
 #[derive(Default)]
@@ -282,6 +323,24 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// Only tells something on a PC without a mouse and with Mouse Keys off.
+    #[test]
+    #[ignore = "needs an interactive desktop without a mouse; run with --ignored"]
+    fn cursor_shows_without_a_mouse() {
+        let present = || unsafe { GetSystemMetrics(SM_MOUSEPRESENT) } != 0;
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(1000));
+        assert!(!present(), "a mouse is plugged in, or Mouse Keys are on");
+        let mut s = MouseStandIn::default();
+        s.check();
+        wait();
+        let m = CursorWatch::default().poll(true).unwrap();
+        assert!(present());
+        assert_eq!(m[..2], [1, 1], "visible, with a shape");
+        drop(s);
+        wait();
+        assert!(!present(), "Mouse Keys should be off again");
     }
 
     #[test]

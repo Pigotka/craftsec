@@ -233,6 +233,8 @@ Client: UDP -> D3D11 video decoder -> shader -> tearing present. Raw frames stay
 - `client.rs`: a low-level keyboard hook takes every key while the window has focus. Input events are repeated until the
   host confirms them and replayed exactly once, in order.
 - The mouse cursor is drawn by the client from the host's cursor shape, so it moves without network delay.
+  Windows has no cursor to show on a host without a mouse, so Mouse Keys are turned on there during the connection.
+  With Num Lock off, the numeric keypad then moves the pointer.
 - `capture.rs`: capture has its own D3D device, because `AcquireNextFrame` holds the device lock while it waits.
 - `screens.rs`: takes a virtual display off the desktop while a monitor is connected, and puts windows back when the monitors
   change.

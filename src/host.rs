@@ -316,9 +316,14 @@ fn start(o: &Opts, session: Session, hello: Hello) -> Active {
     std::thread::spawn(move || clip::run(&s3.clip, true, || s3.stop.load(Relaxed), || true));
     let s4 = sh.clone();
     std::thread::spawn(move || sound::capture(&s4.want_sound, || s4.stop.load(Relaxed), |p| s4.tx.session.send(p)));
+    let real = !o.dry_input;
     let cursor = std::thread::spawn(move || {
-        let mut w = CursorWatch::default();
+        let (mut w, mut mouse, mut checked) = (CursorWatch::default(), MouseStandIn::default(), 0);
         while !s2.stop.load(Relaxed) {
+            if real && now_us() - checked > 1_000_000 {
+                checked = now_us();
+                mouse.check();
+            }
             if let Some(m) = w.poll(s2.want_cursor.swap(false, Relaxed)) {
                 s2.tx.send(K_CURSOR, now_us(), m);
             }
