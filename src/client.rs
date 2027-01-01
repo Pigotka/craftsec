@@ -823,7 +823,7 @@ fn create_window(o: &Opts, a: &Shared) -> Result<HWND> {
                 AdjustWindowRect(&mut r, WS_OVERLAPPEDWINDOW, false)?;
                 (WS_OVERLAPPEDWINDOW, RECT { left: 60, top: 60, right: 60 + r.right - r.left, bottom: 60 + r.bottom - r.top })
             }
-            None => (WS_POPUP, monitor_rect(None)),
+            None => (FULL_SCREEN, monitor_rect(None)),
         };
         // Test runs without input must not steal the focus.
         let quiet = o.no_input || o.background;
@@ -842,6 +842,9 @@ fn create_window(o: &Opts, a: &Shared) -> Result<HWND> {
     }
 }
 
+/// No frame. The box is not drawn, but lets the taskbar button minimise too.
+const FULL_SCREEN: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_MINIMIZEBOX.0);
+
 static QUIET: AtomicBool = AtomicBool::new(false);
 static HINTING: AtomicBool = AtomicBool::new(false);
 static NOTE_WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -849,7 +852,7 @@ static NOTE_WINDOW: AtomicIsize = AtomicIsize::new(0);
 /// Shows a line of text over the picture, or hides it when empty.
 unsafe fn show_note(h: HWND, text: &str) {
     let mut n = HWND(NOTE_WINDOW.load(Relaxed) as *mut _);
-    if text.is_empty() || !IsWindowVisible(h).as_bool() {
+    if text.is_empty() || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
         let _ = ShowWindow(n, SW_HIDE);
         return;
     }
@@ -904,7 +907,7 @@ fn toggle_fullscreen(h: HWND) {
             let (w, t) = ((m.right - m.left) * 3 / 4, (m.bottom - m.top) * 3 / 4);
             (WS_OVERLAPPEDWINDOW, RECT { left: m.left + w / 6, top: m.top + t / 6, right: m.left + w / 6 + w, bottom: m.top + t / 6 + t })
         } else {
-            (WS_POPUP, m)
+            (FULL_SCREEN, m)
         };
         SetWindowLongPtrW(h, GWL_STYLE, (style | WS_VISIBLE).0 as isize);
         let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_NOZORDER);
@@ -959,7 +962,7 @@ fn on_key(a: &Shared, vk: u16, scan: u16, ext: bool, down: bool) {
         }
         *m
     };
-    if m.ctrl != 0 && m.alt != 0 && m.shift != 0 && matches!(k, VK_Q | VK_I | VK_M | VK_F | VK_D) {
+    if m.ctrl != 0 && m.alt != 0 && m.shift != 0 && matches!(k, VK_Q | VK_I | VK_M | VK_F | VK_D | VK_H) {
         if down {
             a.send_input(Ev::ReleaseAll);
             let h = HWND(a.hwnd.load(Relaxed) as *mut _);
@@ -1085,7 +1088,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             if a.input_on {
                 HINTING.store(true, Relaxed);
-                show_note(h, "Ctrl+Alt+Shift+Q disconnects, Ctrl+Alt+Shift+D shows diagnostics");
+                show_note(h, "Ctrl+Alt+Shift+Q disconnects, +H minimises, +D shows diagnostics");
                 SetTimer(Some(h), HINT_TIMER, 4000, None);
             }
         }
@@ -1135,6 +1138,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             VK_M => set_relative(a, h, a.live.load(Relaxed) && !a.relative.load(Relaxed)),
             VK_F => toggle_fullscreen(h),
+            // Takes the focus away too, which gives the keyboard back to this PC.
+            VK_H => {
+                let _ = ShowWindow(h, SW_MINIMIZE);
+            }
             VK_D => {
                 a.diag.fetch_xor(true, Relaxed);
             }
@@ -1143,7 +1150,13 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_SETFOCUS => a.focused.store(true, Relaxed),
         WM_KILLFOCUS => lose_focus(a, h),
         WM_SIZE => {
-            if wp.0 as u32 != SIZE_MINIMIZED {
+            static MINIMISED: AtomicBool = AtomicBool::new(false);
+            let mini = wp.0 as u32 == SIZE_MINIMIZED;
+            if MINIMISED.swap(mini, Relaxed) && !mini {
+                // Something may have happened meanwhile.
+                a.post(WM_NOTE);
+            }
+            if !mini {
                 a.window.store(pack(lp.0 as u16 as i32, hi(lp.0 as usize) as i32), Relaxed);
             }
         }

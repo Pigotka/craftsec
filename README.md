@@ -140,6 +140,7 @@ Hold **Ctrl+Alt+Shift** and press:
 |---|---|
 | **Q** | disconnect |
 | **F** | full screen or window |
+| **H** | minimise, also from full screen; click it in the taskbar to return |
 | **D** | show or hide diagnostics |
 | **I** | send Win, Alt+Tab and similar keys to the host, or keep them here |
 | **M** | mouse mode for games, which need movement instead of a position |

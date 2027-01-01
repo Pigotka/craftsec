@@ -40,7 +40,7 @@ ON EACH PC YOU WANT TO CONTROL (as administrator)
 
 WHILE CONNECTED, Ctrl+Alt+Shift plus
   Q disconnect   F full screen/window   I send Win, Alt+Tab etc. on/off   M mouse mode for games
-  D diagnostics: frames, delay, network and what is slow
+  H minimise   D diagnostics: frames, delay, network and what is slow
 
 ONCE, FOR ALL PCS
   craftsec keygen                 create craftsec.key; keep a copy next to craftsec.exe on every PC
