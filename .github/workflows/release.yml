@@ -1,13 +1,16 @@
-# Every push is tested and built. To release: raise `version` in Cargo.toml,
-# push, then press "Run workflow" on the Actions page (or push the tag vX.Y.Z).
+# Every push to main is tested, built and released. The version is the one in
+# Cargo.toml, or the next free patch number (see next-version.ps1).
 name: Build and release
 
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
-  workflow_dispatch:
+
+# One after the other, as each release takes the next number. None is skipped.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  queue: max
 
 permissions:
   contents: read
@@ -29,7 +32,11 @@ jobs:
       version: ${{ steps.package.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # with all tags
       - run: rustup toolchain install $env:RUST --profile minimal && rustup default $env:RUST
+      - if: github.event_name == 'push'
+        run: .\next-version.ps1
       - run: cargo build --release --locked
       - id: package
         run: .\package.ps1
@@ -42,7 +49,7 @@ jobs:
 
   release:
     needs: [test, build]
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -54,12 +61,9 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: craftsec
-      - name: Check the version
+      - name: Check that the version is new
         run: |
-          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$TAG" ]; then
-            echo "::error::The tag is $GITHUB_REF_NAME but Cargo.toml says $TAG."; exit 1
-          fi
           if gh release view "$TAG" > /dev/null 2>&1; then
-            echo "::error::$TAG is already released. Raise the version in Cargo.toml first."; exit 1
+            echo "::error::$TAG is already released."; exit 1
           fi
       - run: gh release create "$TAG" ./*.zip --target "$GITHUB_SHA" --title "craftsec $TAG" --generate-notes

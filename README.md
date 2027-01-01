@@ -261,8 +261,9 @@ Needs [Rust](https://rustup.rs) with the `x86_64-pc-windows-gnu` toolchain, and 
 PATH. `.\build.ps1` builds the program into `dist`; `cargo test` runs the tests. If your tools are not on PATH, set it in a
 file `dev.local.ps1`, which `build.ps1` runs first and git ignores. `build.rs` adds the icon with `windres`, a part of MinGW-w64.
 
-To release: raise `version` in `Cargo.toml`, push, and press **Run workflow** under Actions > Build and release. GitHub then
-tests, builds and publishes the zip. Pushing the tag `vX.Y.Z` does the same.
+Every push to `main` makes a release: GitHub tests, builds and publishes the zip. It takes the version from `Cargo.toml`, or the
+next free number if that one is released already: 0.7.0, 0.7.1, 0.7.2 and so on. For a bigger step, raise `version` in
+`Cargo.toml` and run `cargo build`, which updates `Cargo.lock`. The repository keeps the version you set, so your own builds show that one.
 `cargo test -- --ignored` checks system keys and needs an unlocked desktop.
 
 Benchmark without a second PC:
